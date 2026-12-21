@@ -127,19 +127,25 @@ random `AUTH_PROVISIONING_KEY` in the server environment and restart the app.
 Keep this key secret and use HTTPS. Then send `POST /api/auth/provision` with
 the key in the `X-Provisioning-Key` header and a JSON body containing
 `user_id`, `password` (at least 12 characters), `display_name`, `role`, and
-`jurisdiction`. The caller must provide the same key from a secure client
-environment or secret manager. For example:
+`jurisdiction`. Advocate accounts must also provide a unique `bar_council_id`;
+it is required at account creation and cannot be changed through the API later.
+The ID is an identity field, not verification that the Bar Council issued it.
+New users have `status: "active"` by default. The
+caller must provide the same key from a secure client environment or secret
+manager. For example:
 
 ```bash
 curl -X POST http://localhost:8020/api/auth/provision \
   -H "X-Provisioning-Key: $AUTH_PROVISIONING_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"saul","password":"<strong-password>","display_name":"Saul","role":"advocate","jurisdiction":"KA-BLR"}'
+  -d '{"user_id":"saul","password":"<strong-password>","display_name":"Saul","role":"advocate","jurisdiction":"KA-BLR","bar_council_id":"KA/12345/2001"}'
 ```
 
 The endpoint is disabled when `AUTH_PROVISIONING_KEY` is unset and rejects
-duplicate user IDs. Do not put the key in the URL or commit it to source
-control.
+duplicate user IDs or Bar Council IDs. Case files store the filing advocate's
+ID and the ID for each advocate recorded for a party. Each named advocate must
+have a Bar Council ID; scheduling uses IDs to distinguish advocates who share
+a name. Do not put the key in the URL or commit it to source control.
 
 ### Access control
 

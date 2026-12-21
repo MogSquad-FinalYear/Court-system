@@ -70,27 +70,44 @@ def _advocate_conflicts(case_id: str, starts_at: str, ends_at: str,
     Deliberately not scoped to one court: a double-listing across two courts
     at the same hour is exactly the conflict that wastes a hearing.
     """
-    advocates = [
-        r["advocate"] for r in query_all(
-            "SELECT DISTINCT advocate FROM parties "
-            "WHERE case_id = ? AND advocate IS NOT NULL AND advocate != ''",
-            (case_id,),
-        )
-    ]
-    if not advocates:
+    advocates = query_all(
+        "SELECT DISTINCT advocate, advocate_bar_council_id FROM parties "
+        "WHERE case_id = ? AND advocate IS NOT NULL AND advocate != ''",
+        (case_id,),
+    )
+    advocate_ids = sorted({
+        r["advocate_bar_council_id"] for r in advocates
+        if r["advocate_bar_council_id"]
+    })
+    legacy_names = sorted({
+        r["advocate"] for r in advocates
+        if not r["advocate_bar_council_id"]
+    })
+    if not advocate_ids and not legacy_names:
         return []
 
-    placeholders = ",".join("?" for _ in advocates)
+    conditions = []
+    params: list = []
+    if advocate_ids:
+        conditions.append(
+            "p.advocate_bar_council_id IN (" +
+            ",".join("?" for _ in advocate_ids) + ")")
+        params.extend(advocate_ids)
+    if legacy_names:
+        conditions.append(
+            "(p.advocate_bar_council_id IS NULL AND p.advocate IN (" +
+            ",".join("?" for _ in legacy_names) + "))")
+        params.extend(legacy_names)
     sql = f"""SELECT DISTINCT p.advocate, h.id AS hearing_id, h.starts_at,
-                     h.ends_at, c.case_number, c.court_id
+                     p.advocate_bar_council_id, h.ends_at, c.case_number, c.court_id
               FROM hearings h
               JOIN cases c ON c.id = h.case_id
               JOIN parties p ON p.case_id = c.id
-              WHERE p.advocate IN ({placeholders})
+              WHERE ({" OR ".join(conditions)})
                 AND h.status != 'adjourned'
                 AND h.case_id != ?
                 AND {_overlap_clause('h.starts_at', 'h.ends_at')}"""
-    params: list = [*advocates, case_id, ends_at, starts_at]
+    params.extend([case_id, ends_at, starts_at])
     if exclude_hearing_id:
         sql += " AND h.id != ?"
         params.append(exclude_hearing_id)
@@ -179,7 +196,9 @@ def check_conflicts(
     for c in _advocate_conflicts(case_id, starts_at, ends_at, exclude_hearing_id):
         problems.append({
             "kind": "advocate_double_listed",
-            "detail": f"{c['advocate']} is already listed in {c['case_number']} "
+            "detail": f"{c['advocate']} "
+                      f"({c['advocate_bar_council_id'] or 'legacy ID unavailable'}) "
+                      f"is already listed in {c['case_number']} "
                       f"before {c['court_id']} ({c['starts_at']}–{c['ends_at']}).",
         })
 
@@ -253,8 +272,10 @@ def cause_list(court_id: str, day: date) -> list[dict]:
     for i, r in enumerate(rows, start=1):
         r["item_no"] = i
         r["advocates"] = [
-            p["advocate"] for p in query_all(
-                "SELECT DISTINCT advocate FROM parties "
+            (f"{p['advocate']} ({p['advocate_bar_council_id']})"
+             if p["advocate_bar_council_id"] else p["advocate"])
+            for p in query_all(
+                "SELECT DISTINCT advocate, advocate_bar_council_id FROM parties "
                 "WHERE case_id = ? AND advocate IS NOT NULL AND advocate != ''",
                 (r["case_id"],),
             )

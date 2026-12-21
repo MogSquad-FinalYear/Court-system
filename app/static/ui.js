@@ -358,6 +358,7 @@ function partyRow(p) {
         <option>petitioner</option><option>respondent</option></select></label>
       <label class="f"><span>Name</span><input class="p-name"></label>
       <label class="f"><span>Advocate</span><input class="p-adv"></label>
+      <label class="f"><span>Advocate Bar Council ID</span><input class="p-adv-id"></label>
     </div>
     <div class="row">
       <label class="f"><span>Email</span><input class="p-email"></label>
@@ -368,6 +369,9 @@ function partyRow(p) {
   if (p.side) div.querySelector(".p-side").value = p.side;
   if (p.name) div.querySelector(".p-name").value = p.name;
   if (p.advocate) div.querySelector(".p-adv").value = p.advocate;
+  if (p.advocate_bar_council_id) {
+    div.querySelector(".p-adv-id").value = p.advocate_bar_council_id;
+  }
   if (p.email) div.querySelector(".p-email").value = p.email;
   if (p.phone) div.querySelector(".p-phone").value = p.phone;
   $("nf-parties").appendChild(div);
@@ -379,6 +383,7 @@ function readParties() {
     side: d.querySelector(".p-side").value,
     name: d.querySelector(".p-name").value.trim(),
     advocate: d.querySelector(".p-adv").value.trim() || null,
+    advocate_bar_council_id: d.querySelector(".p-adv-id").value.trim() || null,
     email: d.querySelector(".p-email").value.trim() || null,
     phone: d.querySelector(".p-phone").value.trim() || null,
     in_custody: d.querySelector(".p-cust").checked,
@@ -473,9 +478,11 @@ async function loadCases() {
       if (!t.ok) { $("cs-detail").innerHTML = problem(t); return; }
       const c = t.data;
       $("cs-detail").innerHTML = msg("ok", `<strong class="mono">${esc(c.case_number)}</strong> &mdash; ${esc(c.title)}`) +
-        "<table><tr><th>side</th><th>party</th><th>advocate</th><th>contact</th></tr>" +
+        `<p>Filed by: ${esc(c.filed_by_bar_council_id || "non-advocate account")}</p>` +
+        "<table><tr><th>side</th><th>party</th><th>advocate</th><th>Bar Council ID</th><th>contact</th></tr>" +
         c.parties.map((p) => `<tr><td>${esc(p.side)}</td><td>${esc(p.name)}</td>
-          <td>${esc(p.advocate || "-")}</td><td class="mono">${esc(p.email || p.phone || "none on record")}</td></tr>`).join("") +
+          <td>${esc(p.advocate || "-")}</td><td class="mono">${esc(p.advocate_bar_council_id || "-")}</td>
+          <td class="mono">${esc(p.email || p.phone || "none on record")}</td></tr>`).join("") +
         "</table>" +
         (c.hearings.length
           ? "<table style='margin-top:10px'><tr><th>hearing</th><th>judge</th><th>hall</th><th>status</th><th>id</th></tr>" +

@@ -128,6 +128,9 @@ def run() -> None:
         for i in range(n):
             boxes.nth(i).locator("input").check()
             boxes.nth(i).locator("select").select_option(needed[i])
+        party_rows = page.locator("#nf-parties .party")
+        party_rows.nth(0).locator(".p-adv-id").fill("UI-BAR-1001")
+        party_rows.nth(1).locator(".p-adv-id").fill("UI-BAR-1002")
         page.fill("#nf-coa", "2026-10-20")      # inside the 90-day limitation
         page.click("#nf-submit")
         page.wait_for_timeout(1200)

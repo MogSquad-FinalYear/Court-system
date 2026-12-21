@@ -117,6 +117,27 @@ def submit_filing(
 
     if not title:
         raise HTTPException(400, "title is required.")
+    if principal.role.value == "advocate" and not principal.bar_council_id:
+        raise HTTPException(
+            403, "Register a Bar Council ID before submitting as an advocate.")
+    if not isinstance(parties, list) or any(not isinstance(p, dict) for p in parties):
+        raise HTTPException(400, "parties must be a list of party objects.")
+
+    for party in parties:
+        advocate_value = party.get("advocate")
+        bar_council_id_value = party.get("advocate_bar_council_id")
+        if (advocate_value is not None and not isinstance(advocate_value, str)) or (
+                bar_council_id_value is not None
+                and not isinstance(bar_council_id_value, str)):
+            raise HTTPException(400, "Advocate name and Bar Council ID must be text.")
+        advocate = (advocate_value or "").strip()
+        bar_council_id = (bar_council_id_value or "").strip()
+        if bool(advocate) != bool(bar_council_id):
+            raise HTTPException(
+                400,
+                "Each listed advocate must include both a name and a Bar Council ID.")
+        party["advocate"] = advocate or None
+        party["advocate_bar_council_id"] = bar_council_id or None
 
     # Every attached document must actually exist and be in this jurisdiction.
     for d in documents:
@@ -170,17 +191,21 @@ def submit_filing(
             cur.execute(
                 """INSERT INTO cases
                    (id, case_number, case_type, court_id, jurisdiction, title,
-                    status, filed_at, filed_by, cause_of_action_date)
-                   VALUES (?, ?, ?, ?, ?, ?, 'filed', ?, ?, ?)""",
+                    status, filed_at, filed_by, cause_of_action_date,
+                    filed_by_bar_council_id)
+                   VALUES (?, ?, ?, ?, ?, ?, 'filed', ?, ?, ?, ?)""",
                 (case_id, case_number, case_type, COURT_ID, jurisdiction, title,
-                 _now(), principal.user_id, coa.isoformat() if coa else None))
+                 _now(), principal.user_id, coa.isoformat() if coa else None,
+                 principal.bar_council_id if principal.role.value == "advocate" else None))
             for p in parties:
                 cur.execute(
                     """INSERT INTO parties
-                       (id, case_id, side, name, advocate, email, phone, in_custody)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (id, case_id, side, name, advocate, advocate_bar_council_id,
+                        email, phone, in_custody)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (str(uuid.uuid4()), case_id, p.get("side"), p.get("name"),
-                     p.get("advocate"), p.get("email"), p.get("phone"),
+                     p.get("advocate"), p.get("advocate_bar_council_id"),
+                     p.get("email"), p.get("phone"),
                      1 if p.get("in_custody") else 0))
 
         cur.execute(
@@ -270,7 +295,7 @@ def get_case(
     return {
         **c,
         "parties": query_all(
-            "SELECT side, name, advocate, email, phone, in_custody "
+            "SELECT side, name, advocate, advocate_bar_council_id, email, phone, in_custody "
             "FROM parties WHERE case_id = ?", (case_id,)),
         "hearings": query_all(
             """SELECT h.id, h.starts_at, h.ends_at, h.status, h.purpose,

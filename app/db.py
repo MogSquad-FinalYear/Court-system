@@ -112,7 +112,8 @@ CREATE TABLE IF NOT EXISTS cases (
     status        TEXT NOT NULL DEFAULT 'filed',
     filed_at      TEXT NOT NULL,
     filed_by      TEXT NOT NULL,
-    cause_of_action_date TEXT
+    cause_of_action_date TEXT,
+    filed_by_bar_council_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cases_juris ON cases(jurisdiction);
 
@@ -122,6 +123,7 @@ CREATE TABLE IF NOT EXISTS parties (
     side        TEXT NOT NULL,          -- petitioner | respondent
     name        TEXT NOT NULL,
     advocate    TEXT,                   -- advocate on record, if any
+    advocate_bar_council_id TEXT,
     email       TEXT,
     phone       TEXT,
     in_custody  INTEGER NOT NULL DEFAULT 0
@@ -269,7 +271,8 @@ CREATE TABLE IF NOT EXISTS users (
     display_name    TEXT NOT NULL,
     role            TEXT NOT NULL,
     jurisdiction    TEXT NOT NULL,
-    active          INTEGER NOT NULL DEFAULT 1,
+    bar_council_id  TEXT,
+    status          TEXT NOT NULL DEFAULT 'active',
     created_at      TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS refresh_tokens (
@@ -342,6 +345,25 @@ def init_db() -> None:
     with _connect() as conn:
         if DATABASE_URL:
             conn.execute(_postgres_schema())
+            existing_user_columns = {
+                row["column_name"] for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'users'")
+            }
+            for table, column in (
+                ("users", "bar_council_id"),
+                ("users", "status"),
+                ("cases", "filed_by_bar_council_id"),
+                ("parties", "advocate_bar_council_id"),
+            ):
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} "
+                    + ("TEXT NOT NULL DEFAULT 'active'"
+                       if table == "users" and column == "status" else "TEXT"))
+            if "status" not in existing_user_columns and "active" in existing_user_columns:
+                conn.execute(
+                    "UPDATE users SET status = CASE WHEN active = 1 "
+                    "THEN 'active' ELSE 'inactive' END")
             for table in ("access_log", "security_events"):
                 conn.execute(
                     f"""SELECT setval(
@@ -352,10 +374,32 @@ def init_db() -> None:
                 )
         else:
             conn.executescript(SCHEMA)
+            existing_user_columns = {r["name"] for r in conn.execute(
+                "PRAGMA table_info(users)").fetchall()}
+            for table, column in (
+                ("users", "bar_council_id"),
+                ("users", "status"),
+                ("cases", "filed_by_bar_council_id"),
+                ("parties", "advocate_bar_council_id"),
+            ):
+                columns = {r["name"] for r in conn.execute(
+                    f"PRAGMA table_info({table})").fetchall()}
+                if column not in columns:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} TEXT "
+                        + ("NOT NULL DEFAULT 'active'" if table == "users" and column == "status"
+                           else ""))
+            if "status" not in existing_user_columns and "active" in existing_user_columns:
+                conn.execute(
+                    "UPDATE users SET status = CASE WHEN active = 1 "
+                    "THEN 'active' ELSE 'inactive' END")
             columns = {r["name"] for r in conn.execute(
                 "PRAGMA table_info(connector_calls)").fetchall()}
             if "owner_user_id" not in columns:
                 conn.execute("ALTER TABLE connector_calls ADD COLUMN owner_user_id TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_bar_council_id "
+            "ON users(bar_council_id) WHERE bar_council_id IS NOT NULL")
 
 
 class _CursorAdapter:

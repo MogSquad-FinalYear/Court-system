@@ -48,6 +48,7 @@ class ProvisionUserIn(BaseModel):
     display_name: str = Field(min_length=1, max_length=200)
     role: Role
     jurisdiction: str = Field(min_length=1, max_length=128)
+    bar_council_id: str | None = Field(default=None, max_length=128)
 
 
 class ChangePasswordIn(BaseModel):
@@ -82,9 +83,11 @@ def _user_view(user: dict) -> dict:
         "id": user["id"],
         "display_name": user["display_name"],
         "roles": [user["role"]],
+        "bar_council_id": user["bar_council_id"],
         "permissions": _permissions(Role(user["role"])),
         "jurisdictions": [user["jurisdiction"]],
-        "active": bool(user["active"]),
+        "status": user["status"],
+        "active": user["status"] == "active",
     }
 
 
@@ -179,14 +182,23 @@ def provision_user(
     if not provisioning_key or not secrets.compare_digest(
             provisioning_key.encode("utf-8"), AUTH_PROVISIONING_KEY.encode("utf-8")):
         raise HTTPException(401, "Invalid provisioning key.")
+    bar_council_id = (body.bar_council_id or "").strip() or None
+    if body.role is Role.ADVOCATE and not bar_council_id:
+        raise HTTPException(422, "Advocate accounts require a Bar Council ID.")
+    if body.role is not Role.ADVOCATE and bar_council_id:
+        raise HTTPException(422, "Bar Council IDs are only for advocate accounts.")
     if query_one("SELECT 1 FROM users WHERE id = ?", (body.user_id,)):
         raise HTTPException(409, "User already exists.")
+    if bar_council_id and query_one(
+            "SELECT 1 FROM users WHERE bar_council_id = ?", (bar_council_id,)):
+        raise HTTPException(409, "Bar Council ID is already registered.")
     with cursor() as cur:
         cur.execute(
-            """INSERT INTO users (id, password_hash, display_name, role, jurisdiction, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO users
+               (id, password_hash, display_name, role, jurisdiction, bar_council_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (body.user_id, generate_password_hash(body.password), body.display_name,
-             body.role.value, body.jurisdiction, _now().isoformat()),
+             body.role.value, body.jurisdiction, bar_council_id, _now().isoformat()),
         )
     user = query_one("SELECT * FROM users WHERE id = ?", (body.user_id,))
     _event(request, "provision_user", "success", detail=f"created account: {body.user_id}")
@@ -199,7 +211,7 @@ def login(body: LoginIn, request: Request, response: Response) -> dict:
     if _too_many_attempts(client):
         raise HTTPException(429, "Too many login attempts. Try again later.")
     user = query_one("SELECT * FROM users WHERE id = ?", (body.user_id,))
-    if not user or not user["active"] or not check_password_hash(
+    if not user or user["status"] != "active" or not check_password_hash(
             user["password_hash"] if user else "", body.password):
         _record_attempt(client)
         _event(request, "login", "failure", detail="invalid credentials")
@@ -235,7 +247,7 @@ def refresh(request: Request, response: Response,
     if datetime.fromisoformat(row["expires_at"]) <= _now():
         raise HTTPException(401, "Authentication required.")
     user = query_one("SELECT * FROM users WHERE id = ?", (row["user_id"],))
-    if not user or not user["active"]:
+    if not user or user["status"] != "active":
         raise HTTPException(401, "Authentication required.")
     with cursor() as cur:
         cur.execute("UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ?",

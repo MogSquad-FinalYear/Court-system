@@ -1,3 +1,4 @@
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -37,18 +38,20 @@ def client(tmp_path, monkeypatch):
     auth.AUTH_PROVISIONING_KEY = ""
     db.init_db()
     with db.cursor() as cur:
-        for user_id, role, jurisdiction in (
-            ("judge-1", "judge", "KA-BLR"),
-            ("public-1", "public", "KA-BLR"),
-            ("advocate-1", "advocate", "KA-BLR"),
-            ("litigant-1", "litigant", "KA-BLR"),
+        for user_id, role, jurisdiction, bar_council_id in (
+            ("judge-1", "judge", "KA-BLR", None),
+            ("public-1", "public", "KA-BLR", None),
+            ("advocate-1", "advocate", "KA-BLR", "KA/2001/2010"),
+            ("litigant-1", "litigant", "KA-BLR", None),
         ):
             cur.execute(
                 """INSERT INTO users
-                   (id, password_hash, display_name, role, jurisdiction, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (id, password_hash, display_name, role, jurisdiction,
+                    bar_council_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (user_id, generate_password_hash("correct-password"), user_id,
-                 role, jurisdiction, datetime.now(timezone.utc).isoformat()),
+                 role, jurisdiction, bar_council_id,
+                 datetime.now(timezone.utc).isoformat()),
             )
     return TestClient(main.app)
 
@@ -84,6 +87,7 @@ def test_login_is_generic_and_me_comes_from_verified_claims(client):
     me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert me.json()["user"]["id"] == "judge-1"
     assert "documents:sign" in me.json()["user"]["permissions"]
+    assert me.json()["user"]["status"] == "active"
 
 
 def test_provision_user_requires_configured_key_and_creates_requested_role(client):
@@ -95,6 +99,7 @@ def test_provision_user_requires_configured_key_and_creates_requested_role(clien
         "display_name": "Saul",
         "role": "advocate",
         "jurisdiction": "KA-BLR",
+        "bar_council_id": "KA/1001/2015",
     }
     assert client.post("/api/auth/provision", json=payload).status_code == 503
 
@@ -112,16 +117,166 @@ def test_provision_user_requires_configured_key_and_creates_requested_role(clien
     assert created.status_code == 201
     assert created.json()["user"]["id"] == "saul"
     assert created.json()["user"]["roles"] == ["advocate"]
+    assert created.json()["user"]["bar_council_id"] == "KA/1001/2015"
+    assert created.json()["user"]["status"] == "active"
 
     duplicate = client.post(
         "/api/auth/provision", json=payload,
         headers={"X-Provisioning-Key": "test-provisioning-key"},
     )
     assert duplicate.status_code == 409
+    duplicate_id = {**payload, "user_id": "another-advocate"}
+    assert client.post(
+        "/api/auth/provision", json=duplicate_id,
+        headers={"X-Provisioning-Key": "test-provisioning-key"},
+    ).status_code == 409
     assert client.post(
         "/api/auth/login",
         json={"user_id": "saul", "password": payload["password"]},
     ).status_code == 200
+
+
+def test_advocate_provisioning_requires_bar_council_id(client):
+    import app.routers.auth as auth
+
+    auth.AUTH_PROVISIONING_KEY = "test-provisioning-key"
+    response = client.post(
+        "/api/auth/provision",
+        headers={"X-Provisioning-Key": "test-provisioning-key"},
+        json={
+            "user_id": "saul",
+            "password": "saul-strong-password",
+            "display_name": "Saul",
+            "role": "advocate",
+            "jurisdiction": "KA-BLR",
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_advocate_id_is_saved_on_case_and_party_record(client):
+    import app.db as db
+
+    token = login(client, "advocate-1")
+    headers = {"Authorization": f"Bearer {token}"}
+    me = client.get("/api/auth/me", headers=headers)
+    assert me.json()["user"]["bar_council_id"] == "KA/2001/2010"
+    assert client.post(
+        "/api/auth/me/bar-council-id",
+        headers=headers,
+        json={"bar_council_id": "KA/another/ID"},
+    ).status_code == 404
+
+    with db.cursor() as cur:
+        for document_id, title in (("app-doc", "Application"), ("aff-doc", "Affidavit")):
+            cur.execute(
+                """INSERT INTO documents
+                   (id, title, doc_type, jurisdiction, classification, created_at, created_by)
+                   VALUES (?, ?, 'filing', 'KA-BLR', 'restricted', ?, 'advocate-1')""",
+                (document_id, title, datetime.now(timezone.utc).isoformat()),
+            )
+
+    response = client.post(
+        "/api/filing",
+        headers=headers,
+        json={
+            "case_type": "M.A",
+            "title": "Petitioners v. State",
+            "parties": [
+                {"side": "petitioner", "name": "Petitioner", "email": "p@example.in",
+                 "advocate": "A. Advocate", "advocate_bar_council_id": "KA/3001/2012"},
+                {"side": "respondent", "name": "State", "email": "s@example.in",
+                 "advocate": "B. Advocate", "advocate_bar_council_id": "KA/3002/2013"},
+            ],
+            "documents": [
+                {"document_id": "app-doc", "role": "application"},
+                {"document_id": "aff-doc", "role": "affidavit"},
+            ],
+        },
+    )
+    assert response.status_code == 201
+    case_id = response.json()["case_id"]
+    case = client.get(f"/api/filing/cases/{case_id}", headers=headers).json()
+    assert case["filed_by_bar_council_id"] == "KA/2001/2010"
+    assert {p["advocate_bar_council_id"] for p in case["parties"]} == {
+        "KA/3001/2012", "KA/3002/2013",
+    }
+
+
+def test_scheduling_conflicts_use_bar_council_id_for_same_name(client):
+    import app.db as db
+    from app.services.calendar import _advocate_conflicts
+
+    now = datetime.now(timezone.utc).isoformat()
+    with db.cursor() as cur:
+        for case_id, case_number in (("target", "M.A 1/2026"), ("booked", "M.A 2/2026")):
+            cur.execute(
+                """INSERT INTO cases
+                   (id, case_number, case_type, court_id, jurisdiction, title,
+                    status, filed_at, filed_by)
+                   VALUES (?, ?, 'M.A', 'court-1', 'KA-BLR', ?, 'filed', ?, 'judge-1')""",
+                (case_id, case_number, case_id, now),
+            )
+        cur.execute(
+            """INSERT INTO parties
+               (id, case_id, side, name, advocate, advocate_bar_council_id)
+               VALUES ('target-party', 'target', 'petitioner', 'P', 'Alex Lee', 'BAR-1'),
+                      ('booked-party', 'booked', 'petitioner', 'Q', 'Alex Lee', 'BAR-2')"""
+        )
+        cur.execute(
+            "INSERT INTO judges (id, name, court_id) VALUES ('judge-1', 'Judge', 'court-1')")
+        cur.execute(
+            "INSERT INTO courtrooms (id, name, court_id) VALUES ('room-1', 'Room', 'court-1')")
+        cur.execute(
+            """INSERT INTO hearings
+               (id, case_id, judge_id, courtroom_id, starts_at, ends_at, created_at, created_by)
+               VALUES ('hearing-1', 'booked', 'judge-1', 'room-1',
+                       '2026-12-22T10:00:00+00:00', '2026-12-22T11:00:00+00:00', ?, 'judge-1')""",
+            (now,),
+        )
+
+    assert _advocate_conflicts(
+        "target", "2026-12-22T10:15:00+00:00", "2026-12-22T10:45:00+00:00", None
+    ) == []
+
+    with db.cursor() as cur:
+        cur.execute(
+            "UPDATE parties SET advocate_bar_council_id = 'BAR-2' WHERE id = 'target-party'")
+    conflicts = _advocate_conflicts(
+        "target", "2026-12-22T10:15:00+00:00", "2026-12-22T10:45:00+00:00", None
+    )
+    assert len(conflicts) == 1
+    assert conflicts[0]["advocate_bar_council_id"] == "BAR-2"
+
+
+def test_existing_user_status_migrates_once_from_active_column(client, tmp_path, monkeypatch):
+    import app.db as db
+
+    legacy_path = tmp_path / "legacy.db"
+    with sqlite3.connect(legacy_path) as conn:
+        conn.execute(
+            """CREATE TABLE users (
+                   id TEXT PRIMARY KEY, password_hash TEXT NOT NULL,
+                   display_name TEXT NOT NULL, role TEXT NOT NULL,
+                   jurisdiction TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+                   created_at TEXT NOT NULL)"""
+        )
+        conn.executemany(
+            """INSERT INTO users
+               (id, password_hash, display_name, role, jurisdiction, active, created_at)
+               VALUES (?, 'hash', ?, 'litigant', 'KA-BLR', ?, '2026-01-01')""",
+            [("enabled", "Enabled", 1), ("disabled", "Disabled", 0)],
+        )
+
+    monkeypatch.setattr(db, "DB_PATH", legacy_path)
+    db.init_db()
+    assert db.query_one("SELECT status FROM users WHERE id = 'enabled'")["status"] == "active"
+    assert db.query_one("SELECT status FROM users WHERE id = 'disabled'")["status"] == "inactive"
+
+    with db.cursor() as cur:
+        cur.execute("UPDATE users SET status = 'suspended' WHERE id = 'enabled'")
+    db.init_db()
+    assert db.query_one("SELECT status FROM users WHERE id = 'enabled'")["status"] == "suspended"
 
 
 def test_provision_user_rejects_short_password(client):

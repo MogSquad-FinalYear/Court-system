@@ -47,6 +47,7 @@ class Principal:
     role: Role
     jurisdiction: str
     permissions: tuple[str, ...] = ()
+    bar_council_id: str | None = None
 
     def may_read(self, classification: str, jurisdiction: str) -> bool:
         try:
@@ -106,8 +107,11 @@ def current_principal(
         raise _auth_error()
     if claims.get("typ") != "access":
         raise _auth_error()
-    user = query_one("SELECT id, active FROM users WHERE id = ?", (claims["sub"],))
-    if not user or not user["active"]:
+    user = query_one(
+        "SELECT id, status, bar_council_id FROM users WHERE id = ?",
+        (claims["sub"],),
+    )
+    if not user or user["status"] != "active":
         raise _auth_error()
     if query_one("SELECT 1 FROM revoked_access_tokens WHERE jti = ?", (claims["jti"],)):
         raise _auth_error()
@@ -121,6 +125,7 @@ def current_principal(
     request.state.principal = Principal(
         user_id=claims["sub"], role=role, jurisdiction=jurisdiction,
         permissions=tuple(claims.get("permissions") or ()),
+        bar_council_id=user["bar_council_id"],
     )
     return request.state.principal
 
