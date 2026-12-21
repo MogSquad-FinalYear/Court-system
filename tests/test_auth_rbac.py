@@ -110,12 +110,19 @@ def test_list_users_filters_by_role_and_requires_filing_submit_permission(client
         assert users[0]["bar_council_id"] == "KA/2001/2010"
         assert "password_hash" not in users[0]
 
-    for user_id in ("public-1", "prison-officer-1"):
+    for user_id in ("public-1",):
         response = client.get(
             "/api/users?role=advocate",
             headers={"Authorization": f"Bearer {login(client, user_id)}"},
         )
         assert response.status_code == 403
+
+    # prison_officer is disabled by default when ENABLE_PRISON_ROLE=false.
+    prison_login = client.post(
+        "/api/auth/login",
+        json={"user_id": "prison-officer-1", "password": "correct-password"},
+    )
+    assert prison_login.status_code == 403
 
     registrar_headers = {
         "Authorization": f"Bearer {login(client, 'registrar-1')}"
@@ -204,7 +211,11 @@ def test_advocate_id_is_saved_on_case_and_party_record(client):
     ).status_code == 404
 
     with db.cursor() as cur:
-        for document_id, title in (("app-doc", "Application"), ("aff-doc", "Affidavit")):
+        for document_id, title in (
+            ("pet-doc", "Visitation Petition"),
+            ("aff-doc", "Affidavit"),
+            ("vak-doc", "Vakalatnama"),
+        ):
             cur.execute(
                 """INSERT INTO documents
                    (id, title, doc_type, jurisdiction, classification, created_at, created_by)
@@ -216,21 +227,23 @@ def test_advocate_id_is_saved_on_case_and_party_record(client):
         "/api/filing",
         headers=headers,
         json={
-            "case_type": "M.A",
-            "title": "Petitioners v. State",
+            "case_type": "VISITATION",
+            "title": "Parent A v. Parent B (Visitation)",
             "parties": [
-                {"side": "petitioner", "name": "Petitioner", "email": "p@example.in",
+                {"side": "petitioner", "name": "Parent A", "email": "p@example.in",
                  "advocate": "A. Advocate", "advocate_bar_council_id": "KA/3001/2012"},
-                {"side": "respondent", "name": "State", "email": "s@example.in",
+                {"side": "respondent", "name": "Parent B", "email": "s@example.in",
                  "advocate": "B. Advocate", "advocate_bar_council_id": "KA/3002/2013"},
             ],
             "documents": [
-                {"document_id": "app-doc", "role": "application"},
+                {"document_id": "pet-doc", "role": "petition"},
                 {"document_id": "aff-doc", "role": "affidavit"},
+                {"document_id": "vak-doc", "role": "vakalatnama"},
             ],
         },
     )
     assert response.status_code == 201
+    assert response.json()["status"] == "accepted"
     case_id = response.json()["case_id"]
     case = client.get(f"/api/filing/cases/{case_id}", headers=headers).json()
     assert case["filed_by_bar_council_id"] == "KA/2001/2010"

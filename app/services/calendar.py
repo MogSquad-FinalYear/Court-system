@@ -255,6 +255,8 @@ def cause_list(court_id: str, day: date) -> list[dict]:
     end = datetime.combine(day, time.max).isoformat()
     rows = query_all(
         """SELECT h.*, c.case_number, c.title, c.case_type, c.jurisdiction,
+                  c.classification, c.is_child_sensitive, c.filed_by, c.assigned_clerk_id,
+                  c.filed_by_bar_council_id,
                   j.name AS judge_name, r.name AS courtroom_name
            FROM hearings h
            JOIN cases c ON c.id = h.case_id

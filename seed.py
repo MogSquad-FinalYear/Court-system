@@ -1,4 +1,4 @@
-"""Seed court resources (judges, courtrooms, holidays) for a usable demo."""
+"""Seed Indian Family Court resources (judges, courtrooms, holidays) for local development."""
 import sys
 sys.path.insert(0, ".")
 from app.db import cursor, init_db
@@ -6,12 +6,12 @@ from app.config import COURT_ID
 
 init_db()
 JUDGES = [
-    ("j-anand",  "Hon'ble Mr Justice Anand Rao", "10:30", "16:30"),
-    ("j-fatima", "Hon'ble Ms Justice Fatima Khan", "11:00", "17:00"),
+    ("j-anand",  "Hon'ble Judge Anand Rao, Principal Family Court", "10:30", "16:30"),
+    ("j-fatima", "Hon'ble Judge Fatima Khan, Additional Family Court", "11:00", "17:00"),
 ]
 ROOMS = [
-    ("cr-1", "Court Hall 1", 60, 1),
-    ("cr-2", "Court Hall 2", 40, 0),
+    ("cr-1", "Family Court Hall 1", 30, 1),
+    ("cr-2", "Family Court Hall 2", 25, 0),
 ]
 HOLIDAYS = [("2026-12-25", "Christmas"), ("2026-01-26", "Republic Day")]
 

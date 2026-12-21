@@ -36,47 +36,48 @@ from app.config import (
 
 
 class CourtDocumentFields(BaseModel):
-    """Schema handed to ADE's extract() for any court filing.
+    """Schema handed to ADE's extract() for any Indian Family Court filing.
 
-    Every field is Optional because this one schema is applied to petitions,
-    affidavits, orders, charge sheets and annexures alike -- a field that
-    does not exist in the document should come back null, not be invented.
-    The descriptions are the actual extraction prompt, so they are written
-    for the model, not for a developer reading the class.
+    Every field is Optional because this one schema is applied to matrimonial
+    petitions, affidavits, financial disclosures, orders, welfare reports and
+    annexures alike -- a field that does not exist in the document should come
+    back null, not be invented. The descriptions are the actual extraction
+    prompt, so they are written for the model, not for a developer reading the
+    class.
     """
 
     case_number: str | None = Field(
         default=None,
-        description="The case or cause number exactly as printed, including "
-                    "the year and case-type prefix (e.g. 'CRL.A. 1184/2024').",
+        description="The Family Court case or petition number exactly as printed, "
+                    "including year and case-type prefix (e.g. 'DIVORCE 14/2026', 'MC 221/2025').",
     )
     court_name: str | None = Field(
-        default=None, description="Full name of the court the document is addressed to or issued by."
+        default=None, description="Full name of the Family Court the document is addressed to or issued by."
     )
     document_title: str | None = Field(
-        default=None, description="The document's own title or heading, e.g. 'Petition under Section 482 CrPC'."
+        default=None, description="The document's own title or heading, e.g. 'Petition under Section 13 of the Hindu Marriage Act, 1955'."
     )
     filing_date: str | None = Field(
         default=None, description="Date the document was filed, signed or issued, as printed on the document."
     )
     petitioners: list[str] = Field(
-        default_factory=list, description="Names of the petitioners, applicants, plaintiffs or complainants."
+        default_factory=list, description="Names of the petitioners or applicants."
     )
     respondents: list[str] = Field(
-        default_factory=list, description="Names of the respondents, defendants or accused."
+        default_factory=list, description="Names of the respondents."
     )
     advocates: list[str] = Field(
         default_factory=list, description="Names of advocates or counsel on record named in the document."
     )
     statutes_cited: list[str] = Field(
         default_factory=list,
-        description="Statutory provisions cited, as printed (e.g. 'Section 420 IPC', 'Article 226').",
+        description="Statutory provisions cited, as printed (e.g. 'Section 13 HMA', 'Section 7 Family Courts Act', 'Section 28 SMA').",
     )
     relief_sought: str | None = Field(
-        default=None, description="A one-sentence summary of the relief, order or prayer being sought."
+        default=None, description="A one-sentence summary of the matrimonial, maintenance, custody or visitation relief sought."
     )
     hearing_date: str | None = Field(
-        default=None, description="Any next hearing or listing date stated in the document."
+        default=None, description="Any next hearing, counselling, mediation or listing date stated in the document."
     )
 
 

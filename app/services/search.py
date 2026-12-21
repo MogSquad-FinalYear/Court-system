@@ -9,9 +9,9 @@ the index has no idea about roles, and encoding the policy into SQL would
 mean two places to keep in sync with security.py. Over-fetching and
 filtering keeps one source of truth for who may see what.
 """
+from app.auth.authorization import Principal, can_access_document
 from app.config import DATABASE_URL
 from app.db import cursor, query_all
-from app.security import Principal
 
 
 def index_version(version_id: str, document_id: str, title: str, markdown: str) -> None:
@@ -54,11 +54,14 @@ def search(principal: Principal, q: str, limit: int = 25) -> list[dict]:
     sql = """
         SELECT f.version_id,
                f.document_id,
+               d.case_id,
                d.title,
                d.case_number,
                d.doc_type,
                d.jurisdiction,
                d.classification,
+               d.is_child_sensitive,
+               d.created_by,
                v.version_no,
                v.uploaded_at,
                {excerpt},
@@ -89,8 +92,5 @@ def search(principal: Principal, q: str, limit: int = 25) -> list[dict]:
     params = (match, match, match, limit * 4) if DATABASE_URL else (match, limit * 4)
     rows = query_all(sql, params)
 
-    visible = [
-        r for r in rows
-        if principal.may_read(r["classification"], r["jurisdiction"])
-    ]
+    visible = [r for r in rows if can_access_document(principal, r)]
     return visible[:limit]

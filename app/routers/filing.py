@@ -1,12 +1,7 @@
-"""Case Initiation & Filing.
+"""Case Initiation & Filing for Indian Family Courts.
 
-Accept filings electronically, calculate fees, validate documents, assign a
-case number, and confirm to all parties.
-
-Order matters here and is deliberate: validate -> compute fee -> allocate
-number. A filing that fails scrutiny never reaches the allocator, so it
-never burns a case number (see services/casenumbers.py on why gaps in a
-court register are a problem, not a cosmetic issue).
+Order is deliberate: VALIDATE -> CALCULATE FEES -> ALLOCATE CASE NUMBER -> REGISTER.
+Rejected filings are persisted with all objections and never consume a case number.
 """
 from __future__ import annotations
 
@@ -16,10 +11,19 @@ from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
-from app.config import COURT_ID
+import app.config as config
+from app.auth.authorization import (
+    Principal,
+    Role,
+    can_access_case,
+    can_access_document,
+    check_jurisdiction_access,
+    current_principal,
+    has_permission,
+)
 from app.db import cursor, query_all, query_one
-from app.security import Principal, current_principal
-from app.services import casenumbers, connectors, fees, validation
+from app.domain.case_types import get_case_type, list_case_types
+from app.services import casenumbers, fees, validation
 
 router = APIRouter(prefix="/api/filing", tags=["Case Initiation & Filing"])
 
@@ -39,18 +43,20 @@ def _parse_date(value: str | None, field: str) -> date | None:
 
 @router.get("/case-types")
 def case_types(principal: Principal = Depends(current_principal)) -> dict:
-    """Accepted case types, with what each requires."""
+    """Configured Indian Family Court case types, requirements, and next case number."""
     return {
         "case_types": [
             {
-                "case_type": ct,
-                "required_documents": validation.REQUIRED_DOCUMENTS[ct],
-                "limitation_days": validation.LIMITATION_DAYS.get(ct),
-                "next_number": casenumbers.peek(COURT_ID, ct),
+                **ct.to_dict(),
+                "next_number": casenumbers.peek(config.COURT_ID, ct.case_type),
             }
-            for ct in sorted(validation.REQUIRED_DOCUMENTS)
+            for ct in list_case_types()
         ],
         "exemptions": fees.EXEMPTIONS,
+        "legal_note": (
+            "Matrimonial remedies depend on applicable personal law. "
+            "Domestic violence matters are not automatically classified as Family Court proceedings."
+        ),
     }
 
 
@@ -59,7 +65,6 @@ def calculate_fees(
     body: dict = Body(...),
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    """Compute court fees for a prospective filing, with a line breakdown."""
     try:
         return fees.calculate(
             case_type=body.get("case_type", ""),
@@ -76,19 +81,15 @@ def validate_filing(
     body: dict = Body(...),
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    """Pre-flight a filing without submitting it.
-
-    Returns every objection at once rather than the first -- four defects
-    should mean one resubmission, not four.
-    """
     objections = validation.validate(
         case_type=body.get("case_type", ""),
         parties=body.get("parties") or [],
         attached_roles=[d.get("role", "") for d in (body.get("documents") or [])],
-        cause_of_action_date=_parse_date(
-            body.get("cause_of_action_date"), "cause_of_action_date"),
+        cause_of_action_date=_parse_date(body.get("cause_of_action_date"), "cause_of_action_date"),
         filing_date=_parse_date(body.get("filing_date"), "filing_date"),
         filed_by_role=principal.role.value,
+        filing_details=body.get("filing_details") or {},
+        enforce_details=bool(body.get("enforce_details", False)),
     )
     return {"clean": not objections, "objections": objections}
 
@@ -98,28 +99,23 @@ def submit_filing(
     body: dict = Body(...),
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    """Submit a filing. Accepted filings get a case number; rejected ones don't.
-
-    A rejected filing is still recorded, with its objections, rather than
-    discarded -- the attempt and its date are part of the record.
-    """
-    if not principal.may_upload:
-        raise HTTPException(
-            403, f"Role '{principal.role.value}' may not submit filings.")
+    if not has_permission(principal, "filing:submit"):
+        raise HTTPException(403, "Permission 'filing:submit' is required to submit filings.")
 
     case_type = body.get("case_type", "")
     title = (body.get("title") or "").strip()
     parties = body.get("parties") or []
     documents = body.get("documents") or []
+    filing_details = body.get("filing_details") or {}
+    personal_law = body.get("personal_law")
     jurisdiction = principal.jurisdiction
     coa = _parse_date(body.get("cause_of_action_date"), "cause_of_action_date")
     filing_date = _parse_date(body.get("filing_date"), "filing_date") or date.today()
 
     if not title:
         raise HTTPException(400, "title is required.")
-    if principal.role.value == "advocate" and not principal.bar_council_id:
-        raise HTTPException(
-            403, "Register a Bar Council ID before submitting as an advocate.")
+    if principal.has_role(Role.ADVOCATE) and not principal.bar_council_id:
+        raise HTTPException(403, "Register a Bar Council ID before submitting as an advocate.")
     if not isinstance(parties, list) or any(not isinstance(p, dict) for p in parties):
         raise HTTPException(400, "parties must be a list of party objects.")
 
@@ -127,30 +123,27 @@ def submit_filing(
         advocate_value = party.get("advocate")
         bar_council_id_value = party.get("advocate_bar_council_id")
         if (advocate_value is not None and not isinstance(advocate_value, str)) or (
-                bar_council_id_value is not None
-                and not isinstance(bar_council_id_value, str)):
+            bar_council_id_value is not None and not isinstance(bar_council_id_value, str)
+        ):
             raise HTTPException(400, "Advocate name and Bar Council ID must be text.")
         advocate = (advocate_value or "").strip()
         bar_council_id = (bar_council_id_value or "").strip()
         if bool(advocate) != bool(bar_council_id):
             raise HTTPException(
-                400,
-                "Each listed advocate must include both a name and a Bar Council ID.")
+                400, "Each listed advocate must include both a name and a Bar Council ID."
+            )
         party["advocate"] = advocate or None
         party["advocate_bar_council_id"] = bar_council_id or None
 
-    # Every attached document must actually exist and be in this jurisdiction.
+    # Every attached document must exist, belong to caller's jurisdiction, and be readable by caller.
     for d in documents:
-        doc = query_one("SELECT * FROM documents WHERE id = ?",
-                        (d.get("document_id"),))
-        if not doc:
+        doc = query_one("SELECT * FROM documents WHERE id = ?", (d.get("document_id"),))
+        if not doc or not can_access_document(principal, doc):
+            raise HTTPException(400, f"Unknown or inaccessible document_id {d.get('document_id')!r}.")
+        if doc["jurisdiction"] != jurisdiction and not principal.has_cross_jurisdiction:
             raise HTTPException(
-                400, f"Unknown document_id {d.get('document_id')!r}.")
-        if doc["jurisdiction"] != jurisdiction:
-            raise HTTPException(
-                400,
-                f"Document {doc['id']} belongs to {doc['jurisdiction']}, "
-                f"not {jurisdiction}.")
+                400, f"Document {doc['id']} belongs to {doc['jurisdiction']}, not {jurisdiction}."
+            )
 
     objections = validation.validate(
         case_type=case_type,
@@ -159,6 +152,8 @@ def submit_filing(
         cause_of_action_date=coa,
         filing_date=filing_date,
         filed_by_role=principal.role.value,
+        filing_details=filing_details,
+        enforce_details=bool(body.get("enforce_details", False)),
     )
 
     try:
@@ -169,80 +164,169 @@ def submit_filing(
             exemptions=body.get("exemptions") or [],
         )
     except ValueError as exc:
-        # An unknown case type already shows up as an objection; keep the
-        # filing rejectable rather than 400-ing the whole request.
         fee = None
         objections.append({
-            "code": "fee_not_calculable", "message": str(exc),
+            "code": "fee_not_calculable",
+            "message": str(exc),
             "remedy": "Correct the case type or claim value.",
         })
 
+    cfg = get_case_type(case_type)
     filing_id = str(uuid.uuid4())
     accepted = not objections
     case_id: str | None = None
     case_number: str | None = None
+    now_iso = _now()
 
     with cursor() as cur:
         if accepted:
             case_id = str(uuid.uuid4())
-            # Allocated inside this same transaction -- see casenumbers.py.
             case_number = casenumbers.allocate(
-                cur, court_id=COURT_ID, case_type=case_type, on=filing_date)
+                cur, court_id=config.COURT_ID, case_type=case_type, on=filing_date
+            )
             cur.execute(
                 """INSERT INTO cases
                    (id, case_number, case_type, court_id, jurisdiction, title,
-                    status, filed_at, filed_by, cause_of_action_date,
+                    status, classification, is_child_sensitive, personal_law,
+                    filing_details_json, filed_at, filed_by, cause_of_action_date,
                     filed_by_bar_council_id)
-                   VALUES (?, ?, ?, ?, ?, ?, 'filed', ?, ?, ?, ?)""",
-                (case_id, case_number, case_type, COURT_ID, jurisdiction, title,
-                 _now(), principal.user_id, coa.isoformat() if coa else None,
-                 principal.bar_council_id if principal.role.value == "advocate" else None))
+                   VALUES (?, ?, ?, ?, ?, ?, 'filed', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    case_id,
+                    case_number,
+                    case_type,
+                    config.COURT_ID,
+                    jurisdiction,
+                    title,
+                    cfg.privacy_classification if cfg else "restricted",
+                    1 if (cfg and cfg.child_sensitive) else 0,
+                    personal_law,
+                    json.dumps(filing_details) if filing_details else None,
+                    now_iso,
+                    principal.user_id,
+                    coa.isoformat() if coa else None,
+                    principal.bar_council_id if principal.has_role(Role.ADVOCATE) else None,
+                ),
+            )
+            seen_advocates: set[tuple[str, str]] = set()
             for p in parties:
+                party_user_id = p.get("user_id")
+                if not party_user_id and principal.has_role(Role.LITIGANT) and p.get("side") == "petitioner":
+                    party_user_id = principal.user_id
                 cur.execute(
                     """INSERT INTO parties
-                       (id, case_id, side, name, advocate, advocate_bar_council_id,
-                        email, phone, in_custody)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (str(uuid.uuid4()), case_id, p.get("side"), p.get("name"),
-                     p.get("advocate"), p.get("advocate_bar_council_id"),
-                     p.get("email"), p.get("phone"),
-                     1 if p.get("in_custody") else 0))
+                       (id, case_id, user_id, side, name, advocate, advocate_bar_council_id,
+                        email, phone, address_for_service, in_custody)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        str(uuid.uuid4()),
+                        case_id,
+                        party_user_id,
+                        p.get("side"),
+                        p.get("name"),
+                        p.get("advocate"),
+                        p.get("advocate_bar_council_id"),
+                        p.get("email"),
+                        p.get("phone"),
+                        p.get("address_for_service"),
+                        1 if p.get("in_custody") else 0,
+                    ),
+                )
+                if p.get("advocate_bar_council_id"):
+                    key = (p["advocate_bar_council_id"], p.get("side") or "petitioner")
+                    if key not in seen_advocates:
+                        seen_advocates.add(key)
+                        adv_user = query_one(
+                            "SELECT id FROM users WHERE bar_council_id = ?",
+                            (p["advocate_bar_council_id"],),
+                        )
+                        cur.execute(
+                            """INSERT INTO case_advocates
+                               (id, case_id, advocate_user_id, advocate_name, bar_council_id,
+                                side, representation_status, authorized_by, authorized_at)
+                               VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)""",
+                            (
+                                str(uuid.uuid4()),
+                                case_id,
+                                adv_user["id"] if adv_user else None,
+                                p["advocate"],
+                                p["advocate_bar_council_id"],
+                                p.get("side") or "petitioner",
+                                principal.user_id,
+                                now_iso,
+                            ),
+                        )
+
+            if principal.has_role(Role.ADVOCATE) and principal.bar_council_id:
+                existing_rep = [k for k in seen_advocates if k[0] == principal.bar_council_id]
+                if not existing_rep:
+                    cur.execute(
+                        """INSERT INTO case_advocates
+                           (id, case_id, advocate_user_id, advocate_name, bar_council_id,
+                            side, representation_status, authorized_by, authorized_at)
+                           VALUES (?, ?, ?, ?, ?, 'petitioner', 'active', ?, ?)""",
+                        (
+                            str(uuid.uuid4()),
+                            case_id,
+                            principal.user_id,
+                            principal.display_name or principal.user_id,
+                            principal.bar_council_id,
+                            principal.user_id,
+                            now_iso,
+                        ),
+                    )
 
         cur.execute(
             """INSERT INTO filings
                (id, case_id, case_type, court_id, jurisdiction, title, status,
                 fee_amount, fee_currency, fee_breakdown, objections,
-                submitted_at, submitted_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (filing_id, case_id, case_type, COURT_ID, jurisdiction, title,
-             "accepted" if accepted else "rejected",
-             fee["total"] if fee else None,
-             fee["currency"] if fee else None,
-             json.dumps(fee) if fee else None,
-             json.dumps(objections), _now(), principal.user_id))
+                filing_details_json, submitted_at, submitted_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                filing_id,
+                case_id,
+                case_type,
+                config.COURT_ID,
+                jurisdiction,
+                title,
+                "accepted" if accepted else "rejected",
+                fee["total"] if fee else None,
+                fee["currency"] if fee else None,
+                json.dumps(fee) if fee else None,
+                json.dumps(objections),
+                json.dumps(filing_details) if filing_details else None,
+                now_iso,
+                principal.user_id,
+            ),
+        )
 
         if accepted:
             for d in documents:
                 cur.execute(
-                    "INSERT INTO filing_documents "
-                    "(filing_id, document_id, role) VALUES (?, ?, ?) "
-                    "ON CONFLICT (filing_id, document_id) DO NOTHING",
-                    (filing_id, d["document_id"], d.get("role", "")))
+                    "INSERT INTO filing_documents (filing_id, document_id, role) "
+                    "VALUES (?, ?, ?) ON CONFLICT (filing_id, document_id) DO NOTHING",
+                    (filing_id, d["document_id"], d.get("role", "")),
+                )
+                cur.execute(
+                    "UPDATE documents SET case_id = ?, case_number = COALESCE(case_number, ?), "
+                    "is_child_sensitive = CASE WHEN ? = 1 THEN 1 ELSE is_child_sensitive END "
+                    "WHERE id = ?",
+                    (case_id, case_number, 1 if (cfg and cfg.child_sensitive) else 0, d["document_id"]),
+                )
 
-    # Confirmation to all parties. Queued through the (mock) notification
-    # connectors rather than claimed as sent -- see services/connectors.py.
     confirmations = []
     if accepted:
         for p in parties:
-            dest = p.get("email") or p.get("phone")
+            dest = p.get("email") or p.get("phone") or p.get("address_for_service")
             confirmations.append({
                 "party": p.get("name"),
                 "destination": dest,
-                "channel": "email" if p.get("email") else
-                           ("sms" if p.get("phone") else None),
-                "status": "queued" if dest else
-                          ("served_through_prison" if p.get("in_custody")
-                           else "no_contact_on_record"),
+                "channel": "email" if p.get("email") else (
+                    "sms" if p.get("phone") else ("post" if p.get("address_for_service") else None)
+                ),
+                "status": "queued" if dest else (
+                    "served_through_prison" if p.get("in_custody") else "no_contact_on_record"
+                ),
             })
 
     return {
@@ -253,9 +337,10 @@ def submit_filing(
         "objections": objections,
         "fee": fee,
         "confirmations": confirmations,
-        "note": None if accepted else
-                "No case number was allocated; rejected filings do not consume "
-                "one. Correct the objections and resubmit.",
+        "note": None if accepted else (
+            "No case number was allocated; rejected filings do not consume one. "
+            "Correct the objections and resubmit."
+        ),
     }
 
 
@@ -267,17 +352,25 @@ def get_filing(
     f = query_one("SELECT * FROM filings WHERE id = ?", (filing_id,))
     if not f:
         raise HTTPException(404, "Unknown filing id.")
-    if f["jurisdiction"] != principal.jurisdiction and \
-            principal.role.value != "registrar":
+    if not check_jurisdiction_access(principal, f["jurisdiction"]):
+        raise HTTPException(404, "Unknown filing id.")
+    if f["case_id"]:
+        case = query_one("SELECT * FROM cases WHERE id = ?", (f["case_id"],))
+        if case and not can_access_case(principal, case):
+            raise HTTPException(404, "Unknown filing id.")
+    elif f["submitted_by"] != principal.user_id and not principal.has_any_role({Role.JUDGE, Role.REGISTRAR, Role.CLERK}):
         raise HTTPException(404, "Unknown filing id.")
     return {
         **f,
         "objections": json.loads(f["objections"] or "[]"),
         "fee_breakdown": json.loads(f["fee_breakdown"] or "null"),
+        "filing_details": json.loads(f["filing_details_json"] or "null"),
         "documents": query_all(
             """SELECT fd.role, d.id AS document_id, d.title, d.doc_type
                FROM filing_documents fd JOIN documents d ON d.id = fd.document_id
-               WHERE fd.filing_id = ?""", (filing_id,)),
+               WHERE fd.filing_id = ?""",
+            (filing_id,),
+        ),
     }
 
 
@@ -287,23 +380,25 @@ def get_case(
     principal: Principal = Depends(current_principal),
 ) -> dict:
     c = query_one("SELECT * FROM cases WHERE id = ?", (case_id,))
-    if not c:
-        raise HTTPException(404, "Unknown case id.")
-    if c["jurisdiction"] != principal.jurisdiction and \
-            principal.role.value != "registrar":
+    if not c or not can_access_case(principal, c):
         raise HTTPException(404, "Unknown case id.")
     return {
         **c,
+        "filing_details": json.loads(c.get("filing_details_json") or "null"),
         "parties": query_all(
-            "SELECT side, name, advocate, advocate_bar_council_id, email, phone, in_custody "
-            "FROM parties WHERE case_id = ?", (case_id,)),
+            "SELECT side, name, advocate, advocate_bar_council_id, email, phone, "
+            "address_for_service, in_custody FROM parties WHERE case_id = ?",
+            (case_id,),
+        ),
         "hearings": query_all(
             """SELECT h.id, h.starts_at, h.ends_at, h.status, h.purpose,
                       j.name AS judge_name, r.name AS courtroom_name
                FROM hearings h
                JOIN judges j ON j.id = h.judge_id
                JOIN courtrooms r ON r.id = h.courtroom_id
-               WHERE h.case_id = ? ORDER BY h.starts_at""", (case_id,)),
+               WHERE h.case_id = ? ORDER BY h.starts_at""",
+            (case_id,),
+        ),
     }
 
 
@@ -312,11 +407,6 @@ def list_cases(
     limit: int = Query(default=50, le=200),
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    rows = query_all(
-        "SELECT * FROM cases ORDER BY filed_at DESC LIMIT ?", (limit * 4,))
-    visible = [
-        r for r in rows
-        if r["jurisdiction"] == principal.jurisdiction
-        or principal.role.value == "registrar"
-    ][:limit]
+    rows = query_all("SELECT * FROM cases ORDER BY filed_at DESC LIMIT ?", (limit * 4,))
+    visible = [r for r in rows if can_access_case(principal, r)][:limit]
     return {"cases": visible}

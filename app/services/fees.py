@@ -1,19 +1,11 @@
-"""Court fee calculation.
+"""Court fee calculation engine for Indian Family Court filings.
 
-READ THIS BEFORE TRUSTING ANY NUMBER BELOW.
-
-The *engine* here is real: ad valorem slabs, fixed fees by case type,
-exemptions, and versioning by effective date all work as written. The
-*figures* are a *** PLACEHOLDER SAMPLE ***. They are not the fee schedule of
-any actual court. Court fees are set by statute and state schedules; using
-these to charge a litigant would be wrong.
-
-Replace `SCHEDULES` with your jurisdiction's real figures. The structure is
-deliberately plain data so that replacement is an edit, not a rewrite.
-
-Versioning by effective date is not decoration: a filing must be able to be
-recomputed years later exactly as it was charged at the time, when a
-schedule has since changed.
+IMPORTANT — PLACEHOLDER DATA ONLY:
+The fee calculation *engine* (effective-date versioning, fixed fees, optional
+ad valorem slabs, surcharges, and exemptions) is real. The *figures* below are
+PLACEHOLDER SAMPLES and NOT gazetted fees under any state Court Fees Act or
+Family Court Rules. Replace `SCHEDULES` with verified statutory figures before
+charging any litigant.
 """
 from __future__ import annotations
 
@@ -26,28 +18,31 @@ from datetime import date
 class FeeSchedule:
     effective_from: date
     currency: str
-    # case_type -> fixed filing fee
     fixed: dict[str, float]
-    # (upper_bound_of_claim, rate) ascending; rate applies to the portion of
-    # the claim falling inside that slab. Final slab uses float('inf').
     ad_valorem_slabs: list[tuple[float, float]]
     ad_valorem_cap: float
-    # flat additions that apply to every filing
     surcharges: dict[str, float] = field(default_factory=dict)
+    is_placeholder: bool = True
 
 
-# *** PLACEHOLDER SAMPLE DATA -- NOT A REAL FEE SCHEDULE ***
+# *** PLACEHOLDER SAMPLE DATA -- NOT STATUTORY COURT FEES ***
 SCHEDULES: list[FeeSchedule] = [
     FeeSchedule(
         effective_from=date(2020, 4, 1),
         currency="INR",
         fixed={
-            "CRL.P": 500.0,      # criminal petition
-            "CRL.A": 750.0,      # criminal appeal
-            "W.P": 1000.0,       # writ petition
-            "O.S": 250.0,        # original suit (plus ad valorem on the claim)
-            "M.A": 300.0,        # miscellaneous application
-            "EXEC": 200.0,       # execution petition
+            "DIVORCE": 300.0,
+            "MUTUAL_DIVORCE": 300.0,
+            "JUDICIAL_SEPARATION": 250.0,
+            "RCR": 250.0,
+            "NULLITY": 300.0,
+            "MAINTENANCE": 100.0,
+            "CUSTODY": 200.0,
+            "VISITATION": 150.0,
+            "GUARDIANSHIP": 200.0,
+            "MARITAL_PROPERTY": 250.0,
+            "MARITAL_INJUNCTION": 200.0,
+            "LEGITIMACY": 200.0,
         },
         ad_valorem_slabs=[(50_000.0, 0.01), (500_000.0, 0.02), (float("inf"), 0.03)],
         ad_valorem_cap=200_000.0,
@@ -57,12 +52,18 @@ SCHEDULES: list[FeeSchedule] = [
         effective_from=date(2024, 4, 1),
         currency="INR",
         fixed={
-            "CRL.P": 600.0,
-            "CRL.A": 900.0,
-            "W.P": 1200.0,
-            "O.S": 300.0,
-            "M.A": 350.0,
-            "EXEC": 250.0,
+            "DIVORCE": 400.0,
+            "MUTUAL_DIVORCE": 400.0,
+            "JUDICIAL_SEPARATION": 300.0,
+            "RCR": 300.0,
+            "NULLITY": 400.0,
+            "MAINTENANCE": 150.0,
+            "CUSTODY": 250.0,
+            "VISITATION": 200.0,
+            "GUARDIANSHIP": 250.0,
+            "MARITAL_PROPERTY": 300.0,
+            "MARITAL_INJUNCTION": 250.0,
+            "LEGITIMACY": 250.0,
         },
         ad_valorem_slabs=[(100_000.0, 0.01), (1_000_000.0, 0.02), (float("inf"), 0.03)],
         ad_valorem_cap=250_000.0,
@@ -72,19 +73,16 @@ SCHEDULES: list[FeeSchedule] = [
 
 CASE_TYPES = sorted(SCHEDULES[-1].fixed)
 
-# Grounds that waive the whole fee. Legal-aid eligibility is decided by the
-# legal aid authority, not here -- the Integration Hub's legal_aid connector
-# is what would confirm it; passing the flag without that confirmation is
-# accepting the applicant's word.
 EXEMPTIONS = {
     "legal_aid": "Legal aid beneficiary (requires legal_aid authority confirmation)",
     "in_forma_pauperis": "Permission to sue as an indigent person",
-    "state_government": "State as petitioner",
+    "women_exemption": "Statutory exemption for eligible women petitioners where applicable",
+    "child_welfare": "Statutory waiver where applicable in child welfare proceedings",
 }
 
 
 def schedule_for(on: date) -> FeeSchedule:
-    """The schedule in force on a given date."""
+    """Return the fee schedule in force on a given date."""
     starts = [s.effective_from for s in SCHEDULES]
     idx = bisect_right(starts, on) - 1
     if idx < 0:
@@ -93,7 +91,6 @@ def schedule_for(on: date) -> FeeSchedule:
 
 
 def _ad_valorem(claim_value: float, sched: FeeSchedule) -> tuple[float, list[dict]]:
-    """Slab-wise, so only the portion inside each slab takes that rate."""
     remaining = claim_value
     lower = 0.0
     total = 0.0
@@ -130,16 +127,12 @@ def calculate(
     filing_date: date | None = None,
     exemptions: list[str] | None = None,
 ) -> dict:
-    """Compute the fee for a prospective filing.
-
-    Returns the total plus a line-by-line breakdown, because a litigant is
-    entitled to see how a fee was arrived at, not just what it came to.
-    """
+    """Compute placeholder fee breakdown for a Family Court filing."""
     on = filing_date or date.today()
     sched = schedule_for(on)
     if case_type not in sched.fixed:
         raise ValueError(
-            f"Unknown case_type '{case_type}'. Known: {sorted(sched.fixed)}"
+            f"Unknown Family Court case_type '{case_type}'. Known: {sorted(sched.fixed)}"
         )
 
     exemptions = exemptions or []
@@ -154,9 +147,12 @@ def calculate(
 
     av_detail: list[dict] = []
     if claim_value:
-        av_total, av_detail = _ad_valorem(float(claim_value), sched)
+        val = float(claim_value)
+        if val < 0:
+            raise ValueError("claim_value cannot be negative.")
+        av_total, av_detail = _ad_valorem(val, sched)
         lines.append({
-            "label": f"Ad valorem on claim of {claim_value:,.2f}",
+            "label": f"Ad valorem on claim of {val:,.2f}",
             "amount": round(av_total, 2),
         })
 
@@ -164,7 +160,6 @@ def calculate(
         lines.append({"label": f"Surcharge: {name}", "amount": round(amount, 2)})
 
     subtotal = round(sum(line["amount"] for line in lines), 2)
-
     waived = 0.0
     if exemptions:
         waived = subtotal
@@ -177,6 +172,8 @@ def calculate(
         "case_type": case_type,
         "filing_date": on.isoformat(),
         "schedule_effective_from": sched.effective_from.isoformat(),
+        "is_placeholder": sched.is_placeholder,
+        "note": "Placeholder fee schedule — not statutory court fees.",
         "currency": sched.currency,
         "subtotal": subtotal,
         "waived": round(waived, 2),

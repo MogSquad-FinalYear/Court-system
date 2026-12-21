@@ -12,25 +12,29 @@ fall out of that for free, all of which this feature needs:
 """
 import hashlib
 import shutil
+import uuid
 from urllib.error import HTTPError
 from urllib.request import urlopen
 from pathlib import Path
 from typing import BinaryIO
 
-from app.config import (
-    BLOB_DIR, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET, CLOUDINARY_CLOUD_NAME,
-    CLOUDINARY_URL,
-)
+import app.config as config
 
-if CLOUDINARY_URL:
+if config.CLOUDINARY_URL:
     import cloudinary
     cloudinary.config(
-        cloud_name=CLOUDINARY_CLOUD_NAME,
-        api_key=CLOUDINARY_API_KEY,
-        api_secret=CLOUDINARY_API_SECRET,
+        cloud_name=config.CLOUDINARY_CLOUD_NAME,
+        api_key=config.CLOUDINARY_API_KEY,
+        api_secret=config.CLOUDINARY_API_SECRET,
     )
 
+# Module-level alias preserved so existing tests monkeypatching `storage.BLOB_DIR` keep working.
+BLOB_DIR = config.BLOB_DIR
 _CHUNK = 1024 * 1024
+
+
+class FileTooLargeError(ValueError):
+    """Raised when an upload stream exceeds MAX_UPLOAD_MB."""
 
 
 def hash_bytes(data: bytes) -> str:
@@ -50,31 +54,29 @@ def blob_path(content_hash: str) -> Path:
     return BLOB_DIR / content_hash[:2] / content_hash[2:4] / content_hash
 
 
-def store_stream(src: BinaryIO) -> tuple[str, int]:
-    """Stream a stream to a temp file, hash as we go, then move into place.
-
-    Streaming rather than reading into memory because court filings are
-    routinely scanned PDFs of several hundred pages. Returns
-    (content_hash, size_bytes).
-    """
+def store_stream(src: BinaryIO, max_bytes: int | None = None) -> tuple[str, int]:
+    """Stream to a unique temp file, enforce size limit while reading, hash, then move."""
     BLOB_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = BLOB_DIR / f".incoming-{id(src)}"
+    tmp = BLOB_DIR / f".incoming-{uuid.uuid4().hex}"
+    limit = max_bytes if max_bytes is not None else config.MAX_UPLOAD_MB * 1024 * 1024
     h = hashlib.sha256()
     size = 0
     try:
         with tmp.open("wb") as out:
             while chunk := src.read(_CHUNK):
-                h.update(chunk)
                 size += len(chunk)
+                if limit and size > limit:
+                    raise FileTooLargeError(f"File exceeds the {config.MAX_UPLOAD_MB}MB limit.")
+                h.update(chunk)
                 out.write(chunk)
         digest = h.hexdigest()
         final = blob_path(digest)
         final.parent.mkdir(parents=True, exist_ok=True)
         if final.exists():
-            tmp.unlink()        # identical bytes already stored
+            tmp.unlink()
         else:
             shutil.move(str(tmp), str(final))
-        if CLOUDINARY_URL:
+        if config.CLOUDINARY_URL:
             import cloudinary.uploader
             cloudinary.uploader.upload(
                 str(final),
@@ -97,7 +99,7 @@ def verify(content_hash: str) -> bool:
 
 def ensure_local(content_hash: str) -> Path:
     path = blob_path(content_hash)
-    if path.exists() or not CLOUDINARY_URL:
+    if path.exists() or not config.CLOUDINARY_URL:
         return path
     import cloudinary.utils
     url, _ = cloudinary.utils.cloudinary_url(

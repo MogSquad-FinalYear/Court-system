@@ -57,6 +57,7 @@ JWT_REFRESH_TTL_DAYS = int(os.environ.get("JWT_REFRESH_TTL_DAYS", "30"))
 AUTH_ALLOW_REGISTRATION = os.environ.get("AUTH_ALLOW_REGISTRATION", "false").lower() == "true"
 AUTH_REGISTRATION_JURISDICTION = os.environ.get("AUTH_REGISTRATION_JURISDICTION", "")
 AUTH_PROVISIONING_KEY = os.environ.get("AUTH_PROVISIONING_KEY", "")
+ENABLE_PRISON_ROLE = os.environ.get("ENABLE_PRISON_ROLE", "false").lower() == "true"
 AUTH_REFRESH_COOKIE = os.environ.get("AUTH_REFRESH_COOKIE", "veritas_refresh")
 AUTH_COOKIE_SECURE = os.environ.get("AUTH_COOKIE_SECURE", "true").lower() == "true"
 AUTH_COOKIE_SAMESITE = os.environ.get("AUTH_COOKIE_SAMESITE", "strict").lower()
@@ -64,6 +65,9 @@ if AUTH_COOKIE_SAMESITE not in {"strict", "lax", "none"}:
     raise RuntimeError("AUTH_COOKIE_SAMESITE must be strict, lax, or none")
 if AUTH_COOKIE_SAMESITE == "none" and not AUTH_COOKIE_SECURE:
     raise RuntimeError("AUTH_COOKIE_SECURE must be true when AUTH_COOKIE_SAMESITE is none")
+
+# Optional symmetric key for envelope encryption metadata/future at-rest encryption hooks.
+DOCUMENT_ENCRYPTION_KEY = os.environ.get("DOCUMENT_ENCRYPTION_KEY", "")
 
 # --- Document Management -------------------------------------------------
 # Landing AI Agentic Document Extraction. The SDK reads this same variable
@@ -94,4 +98,6 @@ SEAL_SIGNING_KEY = os.environ.get(
     "SEAL_SIGNING_KEY", "dev-only-insecure-signing-key-change-me"
 ).encode()
 
-COURT_ID = os.environ.get("COURT_ID", "DISTRICT-COURT-01")
+COURT_ID = os.environ.get("COURT_ID", "FAMILY-COURT-01")
+COURT_NAME = os.environ.get("COURT_NAME", "Principal Family Court")
+DB_BACKUP_DIR = Path(os.environ.get("DB_BACKUP_DIR", DATA_DIR / "backups"))

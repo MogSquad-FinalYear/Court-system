@@ -83,9 +83,20 @@ def attest(
             """INSERT INTO attestations
                (id, version_id, kind, actor_id, actor_role, court_id, seal_number,
                 content_hash, signature, created_at, reason)
-               VALUES (:id, :version_id, :kind, :actor_id, :actor_role, :court_id,
-                       :seal_number, :content_hash, :signature, :created_at, :reason)""",
-            row,
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                row["id"],
+                row["version_id"],
+                row["kind"],
+                row["actor_id"],
+                row["actor_role"],
+                row["court_id"],
+                row["seal_number"],
+                row["content_hash"],
+                row["signature"],
+                row["created_at"],
+                row["reason"],
+            ),
         )
     return row
 

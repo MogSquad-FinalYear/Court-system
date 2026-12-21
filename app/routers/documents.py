@@ -1,12 +1,6 @@
-"""Document Management API.
+"""Document Management API with centralized access control and Landing AI ADE."""
+from __future__ import annotations
 
-Secure, searchable document store with version control, digital signatures,
-court seal stamping, and access permissions by role and jurisdiction.
-
-Text extraction is Landing AI's Agentic Document Extraction -- see
-services/extraction.py for why, and for how upload behaves when it is
-unavailable.
-"""
 import json
 import mimetypes
 import uuid
@@ -16,48 +10,69 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
-from app.config import ALLOWED_SUFFIXES, MAX_UPLOAD_MB, VIDEO_DIR, VIDEO_SUFFIXES
+import app.config as config
+from app.auth.authorization import (
+    Classification,
+    Principal,
+    Role,
+    can_access_document,
+    check_jurisdiction_access,
+    current_principal,
+    has_permission,
+)
 from app.db import cursor, query_all, query_one
 from app.models import (
     AttestationOut,
     DocumentDetail,
     DocumentSummary,
     SearchHit,
+    VersionOut,
     VideoDocumentCreate,
     VideoDocumentOut,
-    VersionOut,
 )
-from app.security import Classification, Principal, current_principal
 from app.services import extraction, search, seals, storage
 
 router = APIRouter(prefix="/api/documents", tags=["Document Management"])
+
+# Module-level alias preserved so existing tests monkeypatching `documents.VIDEO_DIR` work.
+VIDEO_DIR = config.VIDEO_DIR
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _audit(principal: Principal, document_id: str | None, action: str,
-           allowed: bool, detail: str | None = None) -> None:
+def _audit(
+    principal: Principal,
+    document_id: str | None,
+    action: str,
+    allowed: bool,
+    detail: str | None = None,
+) -> None:
     with cursor() as cur:
         cur.execute(
             """INSERT INTO access_log
                (at, actor_id, actor_role, jurisdiction, document_id, action, allowed, detail)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (_now(), principal.user_id, principal.role.value, principal.jurisdiction,
-             document_id, action, 1 if allowed else 0, detail),
+            (
+                _now(),
+                principal.user_id,
+                ",".join(r.value for r in principal.roles),
+                ",".join(principal.jurisdictions),
+                document_id,
+                action,
+                1 if allowed else 0,
+                detail,
+            ),
         )
 
 
-def _deny(principal: Principal, document_id: str | None, action: str,
-          message: str) -> None:
-    """Log a role-gate refusal, then raise 403.
-
-    `_require_read` already logged that this principal *may see* the
-    document; without this, a privileged action they were refused would sit
-    in the audit trail as allowed=True, which is the opposite of what
-    happened.
-    """
+def _deny(
+    principal: Principal,
+    document_id: str | None,
+    action: str,
+    message: str,
+) -> None:
     _audit(principal, document_id, action, False, message)
     raise HTTPException(403, message)
 
@@ -70,20 +85,22 @@ def _load_document(document_id: str) -> dict:
 
 
 def _require_read(principal: Principal, doc: dict, action: str) -> None:
-    allowed = principal.may_read(doc["classification"], doc["jurisdiction"])
-    _audit(principal, doc["id"], action, allowed,
-           None if allowed else f"role={principal.role.value} "
-                                f"jurisdiction={principal.jurisdiction}")
+    allowed = can_access_document(principal, doc)
+    _audit(
+        principal,
+        doc["id"],
+        action,
+        allowed,
+        None if allowed else f"roles={[r.value for r in principal.roles]}",
+    )
     if not allowed:
-        # 404, not 403: confirming a sealed document exists in another
-        # jurisdiction is itself a disclosure.
+        # 404, not 403: concealing existence of restricted/sealed records.
         raise HTTPException(404, "Unknown document id.")
 
 
 def _latest_version(document_id: str) -> dict | None:
     return query_one(
-        "SELECT * FROM document_versions WHERE document_id = ? "
-        "ORDER BY version_no DESC LIMIT 1",
+        "SELECT * FROM document_versions WHERE document_id = ? ORDER BY version_no DESC LIMIT 1",
         (document_id,),
     )
 
@@ -112,21 +129,27 @@ def _version_out(v: dict) -> VersionOut:
 
 def _ingest(upload: UploadFile) -> tuple[str, int]:
     suffix = Path(upload.filename or "").suffix.lower()
-    if suffix not in ALLOWED_SUFFIXES:
+    if suffix not in config.ALLOWED_SUFFIXES:
         raise HTTPException(
-            400, f"Unsupported file type '{suffix}'. Allowed: {sorted(ALLOWED_SUFFIXES)}"
+            400, f"Unsupported file type '{suffix}'. Allowed: {sorted(config.ALLOWED_SUFFIXES)}"
         )
-    content_hash, size = storage.store_stream(upload.file)
+    try:
+        content_hash, size = storage.store_stream(upload.file)
+    except storage.FileTooLargeError as exc:
+        raise HTTPException(413, str(exc))
     if size == 0:
         raise HTTPException(400, "Uploaded file is empty.")
-    if size > MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(413, f"File exceeds the {MAX_UPLOAD_MB}MB limit.")
     return content_hash, size
 
 
-def _run_extraction(version_id: str, document_id: str, title: str,
-                    content_hash: str, filename: str) -> extraction.ExtractionOutcome:
-    if Path(filename).suffix.lower() in VIDEO_SUFFIXES:
+def _run_extraction(
+    version_id: str,
+    document_id: str,
+    title: str,
+    content_hash: str,
+    filename: str,
+) -> extraction.ExtractionOutcome:
+    if Path(filename).suffix.lower() in config.VIDEO_SUFFIXES:
         outcome = extraction.ExtractionOutcome(
             status="skipped", error="Video files are stored without text extraction."
         )
@@ -138,8 +161,15 @@ def _run_extraction(version_id: str, document_id: str, title: str,
                SET extraction_status = ?, markdown = ?, page_count = ?,
                    element_count = ?, fields_json = ?, extraction_error = ?
                WHERE id = ?""",
-            (outcome.status, outcome.markdown, outcome.page_count,
-             outcome.element_count, outcome.fields_json, outcome.error, version_id),
+            (
+                outcome.status,
+                outcome.markdown,
+                outcome.page_count,
+                outcome.element_count,
+                outcome.fields_json,
+                outcome.error,
+                version_id,
+            ),
         )
     if outcome.markdown:
         search.index_version(version_id, document_id, title, outcome.markdown)
@@ -154,20 +184,36 @@ def create_document(
     case_number: str | None = Form(default=None),
     doc_type: str = Form(default="unclassified"),
     classification: str = Form(default=Classification.RESTRICTED.value),
+    is_child_sensitive: bool = Form(default=False),
     note: str | None = Form(default=None),
     principal: Principal = Depends(current_principal),
 ) -> DocumentDetail:
     """Upload a new document (version 1) and extract its text."""
-    if not principal.may_upload:
-        _audit(principal, None, "create", False, "role may not upload")
-        raise HTTPException(403, f"Role '{principal.role.value}' may not upload documents.")
+    if not has_permission(principal, "documents:upload"):
+        _deny(principal, None, "create", "Permission 'documents:upload' is required.")
     try:
-        Classification(classification)
+        cls = Classification(classification)
     except ValueError:
-        raise HTTPException(400, f"classification must be one of "
-                                 f"{[c.value for c in Classification]}")
+        raise HTTPException(
+            400, f"classification must be one of {[c.value for c in Classification]}"
+        )
+    if cls is Classification.SEALED and not has_permission(principal, "documents:seal"):
+        _deny(principal, None, "create", "Only authorized judicial officers or registrars may create sealed documents.")
 
-    jurisdiction = principal.jurisdiction
+    # Scope always derives from verified principal, never from untrusted form input.
+    effective_jurisdiction = (
+        jurisdiction
+        if check_jurisdiction_access(principal, jurisdiction) and principal.has_cross_jurisdiction
+        else principal.jurisdiction
+    )
+    case_id: str | None = None
+    if case_number:
+        linked = query_one("SELECT * FROM cases WHERE case_number = ?", (case_number,))
+        if linked:
+            case_id = linked["id"]
+            if linked.get("is_child_sensitive"):
+                is_child_sensitive = True
+
     content_hash, size = _ingest(file)
     document_id = str(uuid.uuid4())
     version_id = str(uuid.uuid4())
@@ -176,19 +222,38 @@ def create_document(
     with cursor() as cur:
         cur.execute(
             """INSERT INTO documents
-               (id, case_number, title, doc_type, jurisdiction, classification,
-                created_at, created_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (document_id, case_number, title, doc_type, jurisdiction,
-             classification, now, principal.user_id),
+               (id, case_id, case_number, title, doc_type, jurisdiction, classification,
+                is_child_sensitive, created_at, created_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                document_id,
+                case_id,
+                case_number,
+                title,
+                doc_type,
+                effective_jurisdiction,
+                cls.value,
+                1 if is_child_sensitive else 0,
+                now,
+                principal.user_id,
+            ),
         )
         cur.execute(
             """INSERT INTO document_versions
                (id, document_id, version_no, filename, media_type, size_bytes,
                 content_hash, uploaded_at, uploaded_by, note, extraction_status)
                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
-            (version_id, document_id, file.filename, file.content_type, size,
-             content_hash, now, principal.user_id, note),
+            (
+                version_id,
+                document_id,
+                file.filename,
+                file.content_type,
+                size,
+                content_hash,
+                now,
+                principal.user_id,
+                note,
+            ),
         )
 
     _run_extraction(version_id, document_id, title, content_hash, file.filename or "")
@@ -203,12 +268,11 @@ def add_version(
     note: str | None = Form(default=None),
     principal: Principal = Depends(current_principal),
 ) -> DocumentDetail:
-    """Supersede a document with a new version. Prior versions stay intact."""
+    """Supersede a document with a new immutable version."""
     doc = _load_document(document_id)
     _require_read(principal, doc, "add_version")
-    if not principal.may_upload:
-        _deny(principal, document_id, "add_version",
-              f"Role '{principal.role.value}' may not upload documents.")
+    if not has_permission(principal, "documents:upload"):
+        _deny(principal, document_id, "add_version", "Permission 'documents:upload' is required.")
 
     content_hash, size = _ingest(file)
     latest = _latest_version(document_id)
@@ -216,8 +280,7 @@ def add_version(
     if latest and latest["content_hash"] == content_hash:
         raise HTTPException(
             409,
-            f"Identical to version {latest['version_no']} (same content hash); "
-            "nothing to supersede.",
+            f"Identical to version {latest['version_no']} (same content hash); nothing to supersede.",
         )
 
     version_id = str(uuid.uuid4())
@@ -227,12 +290,20 @@ def add_version(
                (id, document_id, version_no, filename, media_type, size_bytes,
                 content_hash, uploaded_at, uploaded_by, note, extraction_status)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
-            (version_id, document_id, next_no, file.filename, file.content_type,
-             size, content_hash, _now(), principal.user_id, note),
+            (
+                version_id,
+                document_id,
+                next_no,
+                file.filename,
+                file.content_type,
+                size,
+                content_hash,
+                _now(),
+                principal.user_id,
+                note,
+            ),
         )
-    _run_extraction(
-        version_id, document_id, doc["title"], content_hash, file.filename or ""
-    )
+    _run_extraction(version_id, document_id, doc["title"], content_hash, file.filename or "")
     _audit(principal, document_id, "add_version", True, f"v{next_no}")
     return get_document(document_id, principal=principal)
 
@@ -263,16 +334,18 @@ def list_documents(
             ORDER BY d.created_at DESC LIMIT ?""",
         (*params, limit * 4),
     )
-    visible = [
-        r for r in rows
-        if principal.may_read(r["classification"], r["jurisdiction"])
-    ][:limit]
+    visible = [r for r in rows if can_access_document(principal, r)][:limit]
     return [
         DocumentSummary(
-            document_id=r["id"], title=r["title"], case_number=r["case_number"],
-            doc_type=r["doc_type"], jurisdiction=r["jurisdiction"],
-            classification=r["classification"], created_at=r["created_at"],
-            created_by=r["created_by"], version_count=r["version_count"],
+            document_id=r["id"],
+            title=r["title"],
+            case_number=r["case_number"],
+            doc_type=r["doc_type"],
+            jurisdiction=r["jurisdiction"],
+            classification=r["classification"],
+            created_at=r["created_at"],
+            created_by=r["created_by"],
+            version_count=r["version_count"],
             last_updated=r["last_updated"],
         )
         for r in visible
@@ -285,23 +358,26 @@ def create_video_document(
     principal: Principal = Depends(current_principal),
 ) -> VideoDocumentOut:
     """Record metadata for a video already stored under its case-number folder."""
-    if not principal.may_upload:
-        _audit(principal, None, "create_video", False, "role may not upload")
-        raise HTTPException(
-            403, f"Role '{principal.role.value}' may not upload documents."
-        )
+    if not has_permission(principal, "documents:upload"):
+        _deny(principal, None, "create_video", "Permission 'documents:upload' is required.")
 
     filename = Path(body.filename)
     suffix = filename.suffix.lower()
-    if filename.name != body.filename or suffix not in VIDEO_SUFFIXES:
+    if filename.name != body.filename or suffix not in config.VIDEO_SUFFIXES:
         raise HTTPException(400, "filename must be a supported video file name.")
 
     root = VIDEO_DIR.resolve()
     video_path = (root / body.case_number / body.filename).resolve()
     if not video_path.is_relative_to(root):
-        raise HTTPException(400, "case_number and filename must identify a file under the video directory.")
+        raise HTTPException(
+            400, "case_number and filename must identify a file under the video directory."
+        )
     if not video_path.is_file():
         raise HTTPException(404, "Stored video file was not found.")
+
+    linked = query_one("SELECT id, is_child_sensitive FROM cases WHERE case_number = ?", (body.case_number,))
+    case_id = linked["id"] if linked else None
+    is_child_sensitive = 1 if (linked and linked.get("is_child_sensitive")) else 0
 
     media_type = mimetypes.guess_type(body.filename)[0] or "application/octet-stream"
     video_document_id = str(uuid.uuid4())
@@ -309,12 +385,23 @@ def create_video_document(
     with cursor() as cur:
         cur.execute(
             """INSERT INTO video_documents
-               (id, case_number, title, filename, doc_type, media_type,
-                jurisdiction, classification, created_at, created_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (video_document_id, body.case_number, body.title, body.filename,
-             body.doc_type, media_type, principal.jurisdiction,
-             Classification.RESTRICTED.value, created_at, principal.user_id),
+               (id, case_id, case_number, title, filename, doc_type, media_type,
+                jurisdiction, classification, is_child_sensitive, created_at, created_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                video_document_id,
+                case_id,
+                body.case_number,
+                body.title,
+                body.filename,
+                body.doc_type,
+                media_type,
+                principal.jurisdiction,
+                Classification.RESTRICTED.value,
+                is_child_sensitive,
+                created_at,
+                principal.user_id,
+            ),
         )
     _audit(principal, video_document_id, "create_video", True, body.filename)
     return VideoDocumentOut(
@@ -336,15 +423,8 @@ def list_video_documents(
     limit: int = Query(default=50, le=200),
     principal: Principal = Depends(current_principal),
 ) -> list[VideoDocumentOut]:
-    """List video metadata visible to the authenticated principal."""
-    rows = query_all(
-        "SELECT * FROM video_documents ORDER BY created_at DESC LIMIT ?",
-        (limit * 4,),
-    )
-    visible = [
-        row for row in rows
-        if principal.may_read(row["classification"], row["jurisdiction"])
-    ][:limit]
+    rows = query_all("SELECT * FROM video_documents ORDER BY created_at DESC LIMIT ?", (limit * 4,))
+    visible = [row for row in rows if can_access_document(principal, row)][:limit]
     return [
         VideoDocumentOut(
             video_document_id=row["id"],
@@ -368,9 +448,8 @@ def search_documents(
     limit: int = Query(default=25, le=100),
     principal: Principal = Depends(current_principal),
 ) -> list[SearchHit]:
-    """Search the text Landing AI extracted, scoped to what this role may read."""
     hits = search.search(principal, q, limit)
-    _audit(principal, None, "search", True, f"q={q!r} hits={len(hits)}")
+    _audit(principal, None, "search", True, f"q_len={len(q)} hits={len(hits)}")
     return [SearchHit(**h) for h in hits]
 
 
@@ -386,9 +465,13 @@ def get_document(
         (document_id,),
     )
     return DocumentDetail(
-        document_id=doc["id"], title=doc["title"], case_number=doc["case_number"],
-        doc_type=doc["doc_type"], jurisdiction=doc["jurisdiction"],
-        classification=doc["classification"], created_at=doc["created_at"],
+        document_id=doc["id"],
+        title=doc["title"],
+        case_number=doc["case_number"],
+        doc_type=doc["doc_type"],
+        jurisdiction=doc["jurisdiction"],
+        classification=doc["classification"],
+        created_at=doc["created_at"],
         created_by=doc["created_by"],
         versions=[_version_out(v) for v in versions],
     )
@@ -400,9 +483,10 @@ def download(
     version: int | None = Query(default=None, description="Defaults to the latest version"),
     principal: Principal = Depends(current_principal),
 ):
-    """Serve the original file bytes for one version."""
     doc = _load_document(document_id)
     _require_read(principal, doc, "download")
+    if not has_permission(principal, "documents:download"):
+        _deny(principal, document_id, "download", "Permission 'documents:download' is required.")
     row = (
         query_one(
             "SELECT * FROM document_versions WHERE document_id = ? AND version_no = ?",
@@ -429,7 +513,6 @@ def get_text(
     version: int | None = Query(default=None),
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    """The Markdown Landing AI produced -- the searchable representation."""
     doc = _load_document(document_id)
     _require_read(principal, doc, "read_text")
     row = (
@@ -458,30 +541,22 @@ def reextract(
     version_no: int,
     principal: Principal = Depends(current_principal),
 ) -> VersionOut:
-    """Retry Landing AI against an already-stored version.
-
-    The path for documents uploaded while the API key was missing or the
-    service was down -- the bytes are already here, only the text is absent.
-    """
     doc = _load_document(document_id)
     _require_read(principal, doc, "reextract")
-    if not principal.may_upload:
-        _deny(principal, document_id, "reextract",
-              f"Role '{principal.role.value}' may not trigger extraction.")
+    if not has_permission(principal, "documents:upload"):
+        _deny(principal, document_id, "reextract", "Permission 'documents:upload' is required.")
     row = query_one(
         "SELECT * FROM document_versions WHERE document_id = ? AND version_no = ?",
         (document_id, version_no),
     )
     if not row:
         raise HTTPException(404, "Unknown version.")
-    if Path(row["filename"]).suffix.lower() in VIDEO_SUFFIXES:
+    if Path(row["filename"]).suffix.lower() in config.VIDEO_SUFFIXES:
         raise HTTPException(400, "Video files do not support text extraction.")
     if not extraction.is_configured():
         raise HTTPException(503, "VISION_AGENT_API_KEY is not configured on this server.")
 
-    _run_extraction(
-        row["id"], document_id, doc["title"], row["content_hash"], row["filename"]
-    )
+    _run_extraction(row["id"], document_id, doc["title"], row["content_hash"], row["filename"])
     refreshed = query_one("SELECT * FROM document_versions WHERE id = ?", (row["id"],))
     return _version_out(refreshed)
 
@@ -493,12 +568,11 @@ def sign_version(
     reason: str | None = Form(default=None),
     principal: Principal = Depends(current_principal),
 ) -> AttestationOut:
-    """Digitally sign one version, binding the signature to its content hash."""
+    """Attest a version with HMAC-SHA256 (tamper evidence; not PKI e-signature)."""
     doc = _load_document(document_id)
     _require_read(principal, doc, "sign")
-    if not principal.may_sign:
-        _deny(principal, document_id, "sign",
-              f"Role '{principal.role.value}' may not sign documents.")
+    if not has_permission(principal, "documents:sign"):
+        _deny(principal, document_id, "sign", "Permission 'documents:sign' is required.")
     row = query_one(
         "SELECT * FROM document_versions WHERE document_id = ? AND version_no = ?",
         (document_id, version_no),
@@ -507,8 +581,12 @@ def sign_version(
         raise HTTPException(404, "Unknown version.")
 
     rec = seals.attest(
-        version_id=row["id"], content_hash=row["content_hash"], kind="signature",
-        actor_id=principal.user_id, actor_role=principal.role.value, reason=reason,
+        version_id=row["id"],
+        content_hash=row["content_hash"],
+        kind="signature",
+        actor_id=principal.user_id,
+        actor_role=principal.role.value,
+        reason=reason,
     )
     _audit(principal, document_id, "sign", True, f"v{version_no}")
     return AttestationOut(**seals.verify_attestation(rec, row["content_hash"]))
@@ -521,12 +599,11 @@ def seal_version(
     reason: str | None = Form(default=None),
     principal: Principal = Depends(current_principal),
 ) -> AttestationOut:
-    """Apply the court seal to one version, issuing a quotable seal number."""
+    """Apply the court seal (HMAC-SHA256; not PKI)."""
     doc = _load_document(document_id)
     _require_read(principal, doc, "seal")
-    if not principal.may_seal:
-        _deny(principal, document_id, "seal",
-              f"Role '{principal.role.value}' may not apply the court seal.")
+    if not has_permission(principal, "documents:seal"):
+        _deny(principal, document_id, "seal", "Permission 'documents:seal' is required.")
     row = query_one(
         "SELECT * FROM document_versions WHERE document_id = ? AND version_no = ?",
         (document_id, version_no),
@@ -535,11 +612,14 @@ def seal_version(
         raise HTTPException(404, "Unknown version.")
 
     rec = seals.attest(
-        version_id=row["id"], content_hash=row["content_hash"], kind="seal",
-        actor_id=principal.user_id, actor_role=principal.role.value, reason=reason,
+        version_id=row["id"],
+        content_hash=row["content_hash"],
+        kind="seal",
+        actor_id=principal.user_id,
+        actor_role=principal.role.value,
+        reason=reason,
     )
-    _audit(principal, document_id, "seal", True,
-           f"v{version_no} seal={rec['seal_number']}")
+    _audit(principal, document_id, "seal", True, f"v{version_no} seal={rec['seal_number']}")
     return AttestationOut(**seals.verify_attestation(rec, row["content_hash"]))
 
 
@@ -548,7 +628,6 @@ def integrity(
     document_id: str,
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    """Re-hash every stored version and re-verify every attestation."""
     doc = _load_document(document_id)
     _require_read(principal, doc, "integrity")
     versions = query_all(
@@ -557,29 +636,30 @@ def integrity(
     )
     report = []
     for v in versions:
-        # Re-hash once per version, then let every attestation on it be
-        # judged against that result rather than re-reading the file.
         bytes_ok = storage.verify(v["content_hash"])
-        attestations = seals.for_version(
-            v["id"], v["content_hash"], blob_verified=bytes_ok
-        )
+        attestations = seals.for_version(v["id"], v["content_hash"], blob_verified=bytes_ok)
         report.append({
             "version_no": v["version_no"],
             "content_hash": v["content_hash"],
             "blob_present": storage.ensure_local(v["content_hash"]).exists(),
             "bytes_match_hash": bytes_ok,
             "attestations": [
-                {"kind": a["kind"], "actor_id": a["actor_id"],
-                 "seal_number": a["seal_number"], "valid": a["valid"],
-                 "signature_valid": a["signature_valid"],
-                 "covers_current_content": a["covers_current_content"],
-                 "blob_verified": a["blob_verified"]}
+                {
+                    "kind": a["kind"],
+                    "actor_id": a["actor_id"],
+                    "seal_number": a["seal_number"],
+                    "valid": a["valid"],
+                    "signature_valid": a["signature_valid"],
+                    "covers_current_content": a["covers_current_content"],
+                    "blob_verified": a["blob_verified"],
+                }
                 for a in attestations
             ],
         })
     return {
         "document_id": document_id,
         "intact": all(v["bytes_match_hash"] for v in report),
+        "signature_scheme_note": "HMAC-SHA256 tamper evidence only (not legally verifiable PKI e-signature).",
         "versions": report,
     }
 
@@ -590,12 +670,10 @@ def audit_trail(
     limit: int = Query(default=100, le=500),
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    """Who accessed this document, when, and whether they were allowed."""
     doc = _load_document(document_id)
     _require_read(principal, doc, "audit")
-    if principal.role.value not in ("judge", "registrar"):
-        _deny(principal, document_id, "audit",
-              "Only a judge or registrar may read the audit trail.")
+    if not has_permission(principal, "documents:audit"):
+        _deny(principal, document_id, "audit", "Permission 'documents:audit' is required.")
     return {
         "document_id": document_id,
         "entries": query_all(

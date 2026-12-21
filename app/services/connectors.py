@@ -1,41 +1,51 @@
-"""Integration Hub.
+"""Integration Hub framework and mock adapters for Indian Family Courts.
 
-WHAT IS REAL HERE AND WHAT IS NOT
----------------------------------
-Real: the calling framework. Idempotency (a repeated key returns the stored
-response instead of calling again), retry with backoff, a circuit breaker
-per connector, an outbound call log kept separate from the document access
-log, and per-connector operation contracts.
+Real framework:
+- User-scoped idempotency (prevents cross-user replay & duplicate charges/actions)
+- Retry with exponential backoff
+- Per-connector circuit breaker
+- Sensitive-data redaction before logging
+- Separate outbound call log (`connector_calls`)
 
-Mock: every upstream. There is no prison management system, payment
-gateway, identity register, legal aid authority or bar directory to talk
-to, so each adapter returns deterministic synthetic data and says so in its
-response (`"mock": true`). Swapping in a real integration means replacing
-one adapter function; nothing in the framework changes.
-
-This is the honest ceiling for this feature without real endpoints and
-credentials. A connector that fabricated a custody confirmation or a
-payment receipt and did *not* mark itself as mock would be worse than no
-connector at all.
+Mock adapters ONLY:
+Every adapter returns `"mock": true` so synthetic data is never mistaken for
+a live external integration. The optional `prison` adapter is disabled unless
+`ENABLE_PRISON_ROLE=true`.
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import random
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Callable
 
+import app.config as config
 from app.db import cursor, query_one
 
-# Breaker: after this many consecutive failures, stop calling for the
-# cooldown period so one dead upstream cannot stall filing for everyone.
 FAIL_THRESHOLD = 3
 COOLDOWN = timedelta(minutes=2)
 MAX_ATTEMPTS = 3
+
+_SENSITIVE_KEYS = frozenset({
+    "identity_number",
+    "aadhaar",
+    "aadhaar_number",
+    "pan",
+    "pan_number",
+    "card_number",
+    "cvv",
+    "password",
+    "otp",
+    "account_number",
+    "bank_account",
+    "ifsc",
+    "token",
+    "secret",
+    "authorization",
+})
 
 
 def _now() -> datetime:
@@ -53,28 +63,8 @@ class CircuitOpen(RuntimeError):
 
 
 # --------------------------------------------------------------------
-# Mock adapters. Each returns ("mock": True) so a caller can never mistake
-# synthetic data for an upstream answer.
+# Mock adapters — always return {"mock": True}
 # --------------------------------------------------------------------
-
-def _mock_prison(operation: str, payload: dict) -> dict:
-    if operation == "custody_status":
-        pid = str(payload.get("party_id", ""))
-        # Deterministic from the id so repeated calls agree with each other.
-        in_custody = int(hashlib.sha256(pid.encode()).hexdigest(), 16) % 2 == 0
-        return {
-            "mock": True, "party_id": pid, "in_custody": in_custody,
-            "facility": "Central Prison, Bengaluru" if in_custody else None,
-            "video_link_available": in_custody,
-        }
-    if operation == "produce_warrant":
-        return {
-            "mock": True, "acknowledged": True,
-            "warrant_id": f"PW-{uuid.uuid4().hex[:8].upper()}",
-            "produce_on": payload.get("produce_on"),
-        }
-    raise ConnectorError(f"prison: unknown operation '{operation}'", retryable=False)
-
 
 def _mock_payments(operation: str, payload: dict) -> dict:
     if operation == "collect":
@@ -82,14 +72,17 @@ def _mock_payments(operation: str, payload: dict) -> dict:
         if amount <= 0:
             raise ConnectorError("payments: amount must be positive", retryable=False)
         return {
-            "mock": True, "status": "captured", "amount": amount,
+            "mock": True,
+            "status": "captured",
+            "amount": amount,
             "currency": payload.get("currency", "INR"),
             "receipt_no": f"RCPT-{uuid.uuid4().hex[:10].upper()}",
             "head_of_account": "0070-Other Administrative Services",
         }
     if operation == "refund":
         return {
-            "mock": True, "status": "refunded",
+            "mock": True,
+            "status": "refunded",
             "amount": payload.get("amount"),
             "refund_no": f"RFND-{uuid.uuid4().hex[:10].upper()}",
         }
@@ -97,13 +90,6 @@ def _mock_payments(operation: str, payload: dict) -> dict:
 
 
 def _mock_identity(operation: str, payload: dict) -> dict:
-    """Verify-only by design.
-
-    The identity number is hashed on the way in and never stored or echoed.
-    Returning it, or persisting it in the call log, would turn this system
-    into a copy of the national identity database, which is exactly what
-    data-minimisation rules exist to prevent.
-    """
     if operation != "verify":
         raise ConnectorError(f"identity: unknown operation '{operation}'", retryable=False)
     number = str(payload.get("identity_number", ""))
@@ -112,9 +98,9 @@ def _mock_identity(operation: str, payload: dict) -> dict:
     digest = hashlib.sha256(number.encode()).hexdigest()
     return {
         "mock": True,
-        "verified": int(digest, 16) % 10 != 0,   # ~90% verify
+        "verified": int(digest, 16) % 10 != 0,
         "name_match": payload.get("name") is not None,
-        "identity_hash": digest[:16],            # never the number itself
+        "identity_hash": digest[:16],
         "note": "identity number is hashed on receipt and never stored",
     }
 
@@ -124,14 +110,16 @@ def _mock_legal_aid(operation: str, payload: dict) -> dict:
         income = float(payload.get("annual_income", 0))
         eligible = income <= 300_000
         return {
-            "mock": True, "eligible": eligible,
-            "ground": "income below statutory ceiling" if eligible else None,
+            "mock": True,
+            "eligible": eligible,
+            "ground": "synthetic mock threshold only (not statutory verification)" if eligible else None,
             "reference": f"LSA-{uuid.uuid4().hex[:8].upper()}" if eligible else None,
         }
     if operation == "assign_counsel":
         return {
-            "mock": True, "assigned": True,
-            "counsel_name": "Smt. Latha Narayan (panel advocate)",
+            "mock": True,
+            "assigned": True,
+            "counsel_name": "Panel Advocate (Mock)",
             "assignment_id": f"LA-{uuid.uuid4().hex[:8].upper()}",
         }
     raise ConnectorError(f"legal_aid: unknown operation '{operation}'", retryable=False)
@@ -139,20 +127,58 @@ def _mock_legal_aid(operation: str, payload: dict) -> dict:
 
 def _mock_bar_directory(operation: str, payload: dict) -> dict:
     if operation != "verify_enrolment":
-        raise ConnectorError(
-            f"bar_directory: unknown operation '{operation}'", retryable=False)
+        raise ConnectorError(f"bar_directory: unknown operation '{operation}'", retryable=False)
     enrolment = str(payload.get("enrolment_number", ""))
     if not enrolment:
-        raise ConnectorError("bar_directory: enrolment_number required",
-                             retryable=False)
+        raise ConnectorError("bar_directory: enrolment_number required", retryable=False)
     return {
         "mock": True,
         "enrolled": True,
         "name": payload.get("name"),
         "enrolment_number": enrolment,
-        "state_bar_council": "Karnataka",
+        "state_bar_council": payload.get("state_bar_council", "Karnataka"),
         "standing": "active",
     }
+
+
+def _mock_police(operation: str, payload: dict) -> dict:
+    if operation == "dispatch_direction":
+        return {
+            "mock": True,
+            "acknowledged": True,
+            "reference_no": f"POL-{uuid.uuid4().hex[:8].upper()}",
+            "direction_type": payload.get("direction_type", "notice_service"),
+        }
+    if operation == "service_status":
+        return {
+            "mock": True,
+            "reference_no": payload.get("reference_no"),
+            "status": "pending_service",
+        }
+    raise ConnectorError(f"police: unknown operation '{operation}'", retryable=False)
+
+
+def _mock_prison(operation: str, payload: dict) -> dict:
+    if not config.ENABLE_PRISON_ROLE:
+        raise ConnectorError("prison connector is disabled by configuration", retryable=False)
+    if operation == "custody_status":
+        pid = str(payload.get("party_id", ""))
+        in_custody = int(hashlib.sha256(pid.encode()).hexdigest(), 16) % 2 == 0
+        return {
+            "mock": True,
+            "party_id": pid,
+            "in_custody": in_custody,
+            "facility": "Mock Correctional Facility" if in_custody else None,
+            "video_link_available": in_custody,
+        }
+    if operation == "produce_warrant":
+        return {
+            "mock": True,
+            "acknowledged": True,
+            "warrant_id": f"PW-{uuid.uuid4().hex[:8].upper()}",
+            "produce_on": payload.get("produce_on"),
+        }
+    raise ConnectorError(f"prison: unknown operation '{operation}'", retryable=False)
 
 
 @dataclass(frozen=True)
@@ -162,32 +188,63 @@ class Connector:
     purpose: str
     operations: tuple[str, ...]
     adapter: Callable[[str, dict], dict]
+    optional: bool = False
 
 
 CONNECTORS: dict[str, Connector] = {
-    c.id: c for c in [
-        Connector("prison", "Prison management system",
-                  "Custody status, produce-warrant acknowledgement, video-link "
-                  "appearance booking for in-custody accused.",
-                  ("custody_status", "produce_warrant"), _mock_prison),
-        Connector("payments", "Payment gateway",
-                  "Court fee collection, refunds on rejected filings, treasury "
-                  "reconciliation.",
-                  ("collect", "refund"), _mock_payments),
-        Connector("identity", "National identity register",
-                  "Party identity verification at filing. Verify-only: the "
-                  "identity number is hashed on receipt and never stored.",
-                  ("verify",), _mock_identity),
-        Connector("legal_aid", "Legal aid authority",
-                  "Fee-exemption eligibility and assignment of panel counsel "
-                  "to unrepresented parties.",
-                  ("check_eligibility", "assign_counsel"), _mock_legal_aid),
-        Connector("bar_directory", "Bar association directory",
-                  "Enrolment verification for advocates filing on a party's "
-                  "behalf; the authority behind the 'advocate' role.",
-                  ("verify_enrolment",), _mock_bar_directory),
+    c.id: c
+    for c in [
+        Connector(
+            "payments",
+            "Court fee payment gateway (Mock)",
+            "Court fee collection and refunds for Family Court filings.",
+            ("collect", "refund"),
+            _mock_payments,
+        ),
+        Connector(
+            "bar_directory",
+            "Bar Council directory (Mock)",
+            "Enrolment verification for advocates appearing before the Family Court.",
+            ("verify_enrolment",),
+            _mock_bar_directory,
+        ),
+        Connector(
+            "legal_aid",
+            "Legal aid authority (Mock)",
+            "Legal aid coordination and panel counsel assignment.",
+            ("check_eligibility", "assign_counsel"),
+            _mock_legal_aid,
+        ),
+        Connector(
+            "identity",
+            "Identity verification register (Mock)",
+            "Authorized party identity verification. Verify-only: hashes number on receipt.",
+            ("verify",),
+            _mock_identity,
+        ),
+        Connector(
+            "police",
+            "Police coordination adapter (Mock)",
+            "Dispatch of Family Court notice-service/protection-related directions.",
+            ("dispatch_direction", "service_status"),
+            _mock_police,
+        ),
+        Connector(
+            "prison",
+            "Prison coordination adapter (Mock, optional)",
+            "Optional custody status and video-link production coordination.",
+            ("custody_status", "produce_warrant"),
+            _mock_prison,
+            optional=True,
+        ),
     ]
 }
+
+
+def is_connector_enabled(connector_id: str) -> bool:
+    if connector_id == "prison":
+        return bool(config.ENABLE_PRISON_ROLE)
+    return connector_id in CONNECTORS
 
 
 # --------------------------------------------------------------------
@@ -195,31 +252,35 @@ CONNECTORS: dict[str, Connector] = {
 # --------------------------------------------------------------------
 
 def _breaker_state(connector_id: str) -> dict:
-    row = query_one(
-        "SELECT * FROM connector_health WHERE connector_id = ?", (connector_id,))
+    row = query_one("SELECT * FROM connector_health WHERE connector_id = ?", (connector_id,))
     if row:
         return row
+    now_iso = _now().isoformat()
     with cursor() as cur:
         cur.execute(
             "INSERT INTO connector_health (connector_id, last_checked) "
             "VALUES (?, ?) ON CONFLICT (connector_id) DO NOTHING",
-            (connector_id, _now().isoformat()))
-    return {"connector_id": connector_id, "consecutive_fails": 0,
-            "opened_at": None, "last_checked": _now().isoformat()}
+            (connector_id, now_iso),
+        )
+    return {
+        "connector_id": connector_id,
+        "consecutive_fails": 0,
+        "opened_at": None,
+        "last_checked": now_iso,
+    }
 
 
 def _record_result(connector_id: str, ok: bool) -> None:
     state = _breaker_state(connector_id)
     fails = 0 if ok else state["consecutive_fails"] + 1
-    opened_at = None
-    if not ok and fails >= FAIL_THRESHOLD:
-        opened_at = _now().isoformat()
+    opened_at = _now().isoformat() if (not ok and fails >= FAIL_THRESHOLD) else None
     with cursor() as cur:
         cur.execute(
             """UPDATE connector_health
                SET consecutive_fails = ?, opened_at = ?, last_checked = ?
                WHERE connector_id = ?""",
-            (fails, opened_at, _now().isoformat(), connector_id))
+            (fails, opened_at, _now().isoformat(), connector_id),
+        )
 
 
 def breaker_open(connector_id: str) -> bool:
@@ -227,11 +288,12 @@ def breaker_open(connector_id: str) -> bool:
     if not state["opened_at"]:
         return False
     if _now() - datetime.fromisoformat(state["opened_at"]) > COOLDOWN:
-        # Cooldown elapsed -- half-open: let the next call through.
         with cursor() as cur:
             cur.execute(
                 "UPDATE connector_health SET opened_at = NULL, "
-                "consecutive_fails = 0 WHERE connector_id = ?", (connector_id,))
+                "consecutive_fails = 0 WHERE connector_id = ?",
+                (connector_id,),
+            )
         return False
     return True
 
@@ -239,11 +301,16 @@ def breaker_open(connector_id: str) -> bool:
 def health() -> list[dict]:
     out = []
     for cid, c in CONNECTORS.items():
+        enabled = is_connector_enabled(cid)
         st = _breaker_state(cid)
         out.append({
-            "connector_id": cid, "name": c.name,
+            "connector_id": cid,
+            "name": c.name,
+            "purpose": c.purpose,
             "operations": list(c.operations),
             "implementation": "mock",
+            "optional": c.optional,
+            "enabled": enabled,
             "circuit": "open" if breaker_open(cid) else "closed",
             "consecutive_fails": st["consecutive_fails"],
         })
@@ -251,16 +318,28 @@ def health() -> list[dict]:
 
 
 # --------------------------------------------------------------------
-# Invocation
+# Redaction & invocation
 # --------------------------------------------------------------------
 
-def _redact(connector_id: str, payload: dict) -> dict:
-    """Never persist secrets or identity numbers in the call log."""
-    redacted = dict(payload)
-    for key in ("identity_number", "card_number", "cvv", "password", "otp"):
-        if key in redacted:
-            redacted[key] = "***redacted***"
-    return redacted
+def _redact(payload: dict) -> dict:
+    """Recursively redact secrets and sensitive Indian PII before logging."""
+    def _clean(value):
+        if isinstance(value, dict):
+            return {
+                k: ("***redacted***" if str(k).lower() in _SENSITIVE_KEYS else _clean(v))
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [_clean(item) for item in value]
+        return value
+
+    return _clean(payload) if isinstance(payload, dict) else {}
+
+
+def _scoped_storage_key(owner_user_id: str | None, raw_key: str) -> str:
+    """Prevent cross-user PK collision or overwrite on identical idempotency keys."""
+    owner = owner_user_id or "system"
+    return hashlib.sha256(f"{owner}::{raw_key}".encode("utf-8")).hexdigest()
 
 
 def invoke(
@@ -273,31 +352,37 @@ def invoke(
     idempotency_key: str | None = None,
     _fail_injection: bool = False,
 ) -> dict:
-    """Call one connector, with idempotency, retry and circuit breaking."""
     connector = CONNECTORS.get(connector_id)
     if connector is None:
         raise ConnectorError(f"Unknown connector '{connector_id}'", retryable=False)
+    if not is_connector_enabled(connector_id):
+        raise ConnectorError(f"Connector '{connector_id}' is disabled.", retryable=False)
     if operation not in connector.operations:
         raise ConnectorError(
-            f"{connector_id}: unknown operation '{operation}'. "
-            f"Known: {list(connector.operations)}", retryable=False)
+            f"{connector_id}: unknown operation '{operation}'. Known: {list(connector.operations)}",
+            retryable=False,
+        )
 
-    key = idempotency_key or str(uuid.uuid4())
+    raw_key = idempotency_key or str(uuid.uuid4())
+    storage_key = _scoped_storage_key(owner_user_id, raw_key)
     prior = query_one(
-        "SELECT * FROM connector_calls WHERE idempotency_key = ? "
-        "AND owner_user_id = ?",
-        (key, owner_user_id))
+        "SELECT * FROM connector_calls WHERE idempotency_key = ? AND owner_user_id = ?",
+        (storage_key, owner_user_id),
+    )
     if prior and prior["status"] == "ok":
         return {
-            "connector_id": connector_id, "operation": operation,
-            "idempotency_key": key, "replayed": True,
+            "connector_id": connector_id,
+            "operation": operation,
+            "idempotency_key": raw_key,
+            "replayed": True,
             "result": json.loads(prior["response_json"] or "{}"),
         }
 
     if breaker_open(connector_id):
         raise CircuitOpen(
-            f"Circuit breaker open for '{connector_id}' after "
-            f"{FAIL_THRESHOLD} consecutive failures; not calling upstream.")
+            f"Circuit breaker open for '{connector_id}' after {FAIL_THRESHOLD} "
+            "consecutive failures; not calling upstream."
+        )
 
     started = time.time()
     last_error: Exception | None = None
@@ -312,25 +397,44 @@ def invoke(
             with cursor() as cur:
                 cur.execute(
                     """INSERT INTO connector_calls
-                       (idempotency_key, connector_id, operation, request_json,
-                        response_json, status, attempts, called_at, called_by,
-                        duration_ms, owner_user_id)
-                       VALUES (?, ?, ?, ?, ?, 'ok', ?, ?, ?, ?, ?)
+                       (idempotency_key, raw_idempotency_key, connector_id, operation,
+                        request_json, response_json, status, attempts, called_at,
+                        called_by, duration_ms, owner_user_id)
+                       VALUES (?, ?, ?, ?, ?, ?, 'ok', ?, ?, ?, ?, ?)
                        ON CONFLICT (idempotency_key) DO UPDATE SET
-                       connector_id=EXCLUDED.connector_id, operation=EXCLUDED.operation,
-                       request_json=EXCLUDED.request_json, response_json=EXCLUDED.response_json,
-                       status=EXCLUDED.status, attempts=EXCLUDED.attempts,
-                       called_at=EXCLUDED.called_at, called_by=EXCLUDED.called_by,
-                       duration_ms=EXCLUDED.duration_ms, owner_user_id=EXCLUDED.owner_user_id""",
-                    (key, connector_id, operation,
-                     json.dumps(_redact(connector_id, payload)),
-                     json.dumps(result), attempts, _now().isoformat(), caller,
-                     duration, owner_user_id))
+                       raw_idempotency_key=EXCLUDED.raw_idempotency_key,
+                       connector_id=EXCLUDED.connector_id,
+                       operation=EXCLUDED.operation,
+                       request_json=EXCLUDED.request_json,
+                       response_json=EXCLUDED.response_json,
+                       status=EXCLUDED.status,
+                       attempts=EXCLUDED.attempts,
+                       called_at=EXCLUDED.called_at,
+                       called_by=EXCLUDED.called_by,
+                       duration_ms=EXCLUDED.duration_ms,
+                       owner_user_id=EXCLUDED.owner_user_id""",
+                    (
+                        storage_key,
+                        raw_key,
+                        connector_id,
+                        operation,
+                        json.dumps(_redact(payload)),
+                        json.dumps(result),
+                        attempts,
+                        _now().isoformat(),
+                        caller,
+                        duration,
+                        owner_user_id,
+                    ),
+                )
             _record_result(connector_id, ok=True)
             return {
-                "connector_id": connector_id, "operation": operation,
-                "idempotency_key": key, "replayed": False,
-                "attempts": attempts, "duration_ms": duration,
+                "connector_id": connector_id,
+                "operation": operation,
+                "idempotency_key": raw_key,
+                "replayed": False,
+                "attempts": attempts,
+                "duration_ms": duration,
                 "result": result,
             }
         except ConnectorError as exc:
@@ -344,19 +448,35 @@ def invoke(
     with cursor() as cur:
         cur.execute(
             """INSERT INTO connector_calls
-               (idempotency_key, connector_id, operation, request_json,
-                response_json, status, attempts, called_at, called_by, duration_ms,
-                owner_user_id)
-               VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?, ?, ?)
+               (idempotency_key, raw_idempotency_key, connector_id, operation,
+                request_json, response_json, status, attempts, called_at,
+                called_by, duration_ms, owner_user_id)
+               VALUES (?, ?, ?, ?, ?, ?, 'failed', ?, ?, ?, ?, ?)
                ON CONFLICT (idempotency_key) DO UPDATE SET
-               connector_id=EXCLUDED.connector_id, operation=EXCLUDED.operation,
-               request_json=EXCLUDED.request_json, response_json=EXCLUDED.response_json,
-               status=EXCLUDED.status, attempts=EXCLUDED.attempts,
-               called_at=EXCLUDED.called_at, called_by=EXCLUDED.called_by,
-               duration_ms=EXCLUDED.duration_ms, owner_user_id=EXCLUDED.owner_user_id""",
-            (key, connector_id, operation,
-             json.dumps(_redact(connector_id, payload)),
-             json.dumps({"error": str(last_error)}), attempts,
-             _now().isoformat(), caller, duration, owner_user_id))
+               raw_idempotency_key=EXCLUDED.raw_idempotency_key,
+               connector_id=EXCLUDED.connector_id,
+               operation=EXCLUDED.operation,
+               request_json=EXCLUDED.request_json,
+               response_json=EXCLUDED.response_json,
+               status=EXCLUDED.status,
+               attempts=EXCLUDED.attempts,
+               called_at=EXCLUDED.called_at,
+               called_by=EXCLUDED.called_by,
+               duration_ms=EXCLUDED.duration_ms,
+               owner_user_id=EXCLUDED.owner_user_id""",
+            (
+                storage_key,
+                raw_key,
+                connector_id,
+                operation,
+                json.dumps(_redact(payload)),
+                json.dumps({"error": str(last_error)}),
+                attempts,
+                _now().isoformat(),
+                caller,
+                duration,
+                owner_user_id,
+            ),
+        )
     _record_result(connector_id, ok=False)
     raise ConnectorError(str(last_error), retryable=False)
