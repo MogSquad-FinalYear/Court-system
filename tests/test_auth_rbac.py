@@ -41,7 +41,9 @@ def client(tmp_path, monkeypatch):
         for user_id, role, jurisdiction, bar_council_id in (
             ("judge-1", "judge", "KA-BLR", None),
             ("registrar-1", "registrar", "KA-BLR", None),
+            ("clerk-1", "clerk", "KA-BLR", None),
             ("public-1", "public", "KA-BLR", None),
+            ("prison-officer-1", "prison_officer", "KA-BLR", None),
             ("advocate-1", "advocate", "KA-BLR", "KA/2001/2010"),
             ("litigant-1", "litigant", "KA-BLR", None),
         ):
@@ -91,26 +93,37 @@ def test_login_is_generic_and_me_comes_from_verified_claims(client):
     assert me.json()["user"]["status"] == "active"
 
 
-def test_list_users_filters_by_role_and_requires_registrar(client):
+def test_list_users_filters_by_role_and_requires_filing_submit_permission(client):
     assert client.get("/api/users?role=advocate").status_code == 401
 
-    judge_token = login(client, "judge-1")
-    assert client.get(
-        "/api/users?role=advocate",
-        headers={"Authorization": f"Bearer {judge_token}"},
-    ).status_code == 403
+    for user_id in (
+        "judge-1", "registrar-1", "clerk-1", "advocate-1", "litigant-1"
+    ):
+        response = client.get(
+            "/api/users?role=advocate",
+            headers={"Authorization": f"Bearer {login(client, user_id)}"},
+        )
+        assert response.status_code == 200
+        users = response.json()["users"]
+        assert [user["id"] for user in users] == ["advocate-1"]
+        assert users[0]["role"] == "advocate"
+        assert users[0]["bar_council_id"] == "KA/2001/2010"
+        assert "password_hash" not in users[0]
 
-    registrar_token = login(client, "registrar-1")
-    headers = {"Authorization": f"Bearer {registrar_token}"}
-    response = client.get("/api/users?role=advocate", headers=headers)
-    assert response.status_code == 200
-    users = response.json()["users"]
-    assert [user["id"] for user in users] == ["advocate-1"]
-    assert users[0]["role"] == "advocate"
-    assert users[0]["bar_council_id"] == "KA/2001/2010"
-    assert "password_hash" not in users[0]
+    for user_id in ("public-1", "prison-officer-1"):
+        response = client.get(
+            "/api/users?role=advocate",
+            headers={"Authorization": f"Bearer {login(client, user_id)}"},
+        )
+        assert response.status_code == 403
 
-    assert client.get("/api/users?role=not-a-role", headers=headers).status_code == 422
+    registrar_headers = {
+        "Authorization": f"Bearer {login(client, 'registrar-1')}"
+    }
+    invalid_role = client.get(
+        "/api/users?role=not-a-role", headers=registrar_headers
+    )
+    assert invalid_role.status_code == 422
 
 
 def test_provision_user_requires_configured_key_and_creates_requested_role(client):

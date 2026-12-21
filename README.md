@@ -147,10 +147,11 @@ ID and the ID for each advocate recorded for a party. Each named advocate must
 have a Bar Council ID; scheduling uses IDs to distinguish advocates who share
 a name. Do not put the key in the URL or commit it to source control.
 
-Registrars can list users with `GET /api/users`; filter by role with, for
-example, `GET /api/users?role=advocate`. Send the access token as a Bearer token
-in the `Authorization` header. The response includes user identity, role,
-jurisdiction, Bar Council ID, and status, but never password hashes.
+Users with the `filing:submit` permission can list users with `GET /api/users`;
+filter by role with, for example, `GET /api/users?role=advocate`. Send the
+access token as a Bearer token in the `Authorization` header. The response
+includes user identity, role, jurisdiction, Bar Council ID, and status, but
+never password hashes.
 
 ### Access control
 

@@ -11,8 +11,8 @@ def list_users(
     role: Role | None = None,
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    if principal.role is not Role.REGISTRAR:
-        raise HTTPException(403, "Only registrars may list users.")
+    if "filing:submit" not in principal.permissions:
+        raise HTTPException(403, "Permission 'filing:submit' is required to list users.")
 
     fields = "id, display_name, role, bar_council_id, jurisdiction, status"
     if role is None:
