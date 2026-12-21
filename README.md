@@ -122,6 +122,25 @@ configured. Self-registered accounts are always created as `litigant`; users
 cannot choose a privileged role or jurisdiction. `/health` and `/ui` remain
 public; business API routes require authentication.
 
+To create an account with a chosen role through the API, set a long,
+random `AUTH_PROVISIONING_KEY` in the server environment and restart the app.
+Keep this key secret and use HTTPS. Then send `POST /api/auth/provision` with
+the key in the `X-Provisioning-Key` header and a JSON body containing
+`user_id`, `password` (at least 12 characters), `display_name`, `role`, and
+`jurisdiction`. The caller must provide the same key from a secure client
+environment or secret manager. For example:
+
+```bash
+curl -X POST http://localhost:8020/api/auth/provision \
+  -H "X-Provisioning-Key: $AUTH_PROVISIONING_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"saul","password":"<strong-password>","display_name":"Saul","role":"advocate","jurisdiction":"KA-BLR"}'
+```
+
+The endpoint is disabled when `AUTH_PROVISIONING_KEY` is unset and rejects
+duplicate user IDs. Do not put the key in the URL or commit it to source
+control.
+
 ### Access control
 
 Documents carry a `classification` (`public` / `restricted` / `sealed`) and

@@ -56,6 +56,7 @@ JWT_ACCESS_TTL_MINUTES = int(os.environ.get("JWT_ACCESS_TTL_MINUTES", "10"))
 JWT_REFRESH_TTL_DAYS = int(os.environ.get("JWT_REFRESH_TTL_DAYS", "30"))
 AUTH_ALLOW_REGISTRATION = os.environ.get("AUTH_ALLOW_REGISTRATION", "false").lower() == "true"
 AUTH_REGISTRATION_JURISDICTION = os.environ.get("AUTH_REGISTRATION_JURISDICTION", "")
+AUTH_PROVISIONING_KEY = os.environ.get("AUTH_PROVISIONING_KEY", "")
 AUTH_REFRESH_COOKIE = os.environ.get("AUTH_REFRESH_COOKIE", "veritas_refresh")
 AUTH_COOKIE_SECURE = os.environ.get("AUTH_COOKIE_SECURE", "true").lower() == "true"
 AUTH_COOKIE_SAMESITE = os.environ.get("AUTH_COOKIE_SAMESITE", "strict").lower()

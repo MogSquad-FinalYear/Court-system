@@ -29,10 +29,12 @@ def client(tmp_path, monkeypatch):
     config.JWT_PRIVATE_KEY = private_pem
     config.JWT_PUBLIC_KEY = public_pem
     config.AUTH_COOKIE_SECURE = False
+    config.AUTH_PROVISIONING_KEY = ""
     import app.main as main
     security.JWT_PUBLIC_KEY = public_pem
     auth.JWT_PRIVATE_KEY = private_pem
     auth.AUTH_COOKIE_SECURE = False
+    auth.AUTH_PROVISIONING_KEY = ""
     db.init_db()
     with db.cursor() as cur:
         for user_id, role, jurisdiction in (
@@ -82,6 +84,62 @@ def test_login_is_generic_and_me_comes_from_verified_claims(client):
     me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert me.json()["user"]["id"] == "judge-1"
     assert "documents:sign" in me.json()["user"]["permissions"]
+
+
+def test_provision_user_requires_configured_key_and_creates_requested_role(client):
+    import app.routers.auth as auth
+
+    payload = {
+        "user_id": "saul",
+        "password": "saul-strong-password",
+        "display_name": "Saul",
+        "role": "advocate",
+        "jurisdiction": "KA-BLR",
+    }
+    assert client.post("/api/auth/provision", json=payload).status_code == 503
+
+    auth.AUTH_PROVISIONING_KEY = "test-provisioning-key"
+    denied = client.post(
+        "/api/auth/provision", json=payload,
+        headers={"X-Provisioning-Key": "wrong-key"},
+    )
+    assert denied.status_code == 401
+
+    created = client.post(
+        "/api/auth/provision", json=payload,
+        headers={"X-Provisioning-Key": "test-provisioning-key"},
+    )
+    assert created.status_code == 201
+    assert created.json()["user"]["id"] == "saul"
+    assert created.json()["user"]["roles"] == ["advocate"]
+
+    duplicate = client.post(
+        "/api/auth/provision", json=payload,
+        headers={"X-Provisioning-Key": "test-provisioning-key"},
+    )
+    assert duplicate.status_code == 409
+    assert client.post(
+        "/api/auth/login",
+        json={"user_id": "saul", "password": payload["password"]},
+    ).status_code == 200
+
+
+def test_provision_user_rejects_short_password(client):
+    import app.routers.auth as auth
+
+    auth.AUTH_PROVISIONING_KEY = "test-provisioning-key"
+    response = client.post(
+        "/api/auth/provision",
+        headers={"X-Provisioning-Key": "test-provisioning-key"},
+        json={
+            "user_id": "saul",
+            "password": "short",
+            "display_name": "Saul",
+            "role": "advocate",
+            "jurisdiction": "KA-BLR",
+        },
+    )
+    assert response.status_code == 422
 
 
 def test_refresh_rotates_and_reuse_revokes_family(client):

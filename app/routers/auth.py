@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import jwt
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -14,6 +15,7 @@ from app.config import (
     AUTH_ALLOW_REGISTRATION,
     AUTH_COOKIE_SECURE,
     AUTH_COOKIE_SAMESITE,
+    AUTH_PROVISIONING_KEY,
     CORS_ORIGINS,
     AUTH_REGISTRATION_JURISDICTION,
     AUTH_REFRESH_COOKIE,
@@ -38,6 +40,14 @@ class LoginIn(BaseModel):
 
 class RegisterIn(LoginIn):
     display_name: str = Field(min_length=1, max_length=200)
+
+
+class ProvisionUserIn(BaseModel):
+    user_id: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=12, max_length=256)
+    display_name: str = Field(min_length=1, max_length=200)
+    role: Role
+    jurisdiction: str = Field(min_length=1, max_length=128)
 
 
 class ChangePasswordIn(BaseModel):
@@ -155,6 +165,31 @@ def register(body: RegisterIn, request: Request) -> dict:
         )
     user = query_one("SELECT * FROM users WHERE id = ?", (body.user_id,))
     _event(request, "register", "success", detail="account created")
+    return {"user": _user_view(user)}
+
+
+@router.post("/provision", status_code=201)
+def provision_user(
+    body: ProvisionUserIn,
+    request: Request,
+    provisioning_key: str | None = Header(default=None, alias="X-Provisioning-Key"),
+) -> dict:
+    if not AUTH_PROVISIONING_KEY:
+        raise HTTPException(503, "User provisioning is not configured.")
+    if not provisioning_key or not secrets.compare_digest(
+            provisioning_key.encode("utf-8"), AUTH_PROVISIONING_KEY.encode("utf-8")):
+        raise HTTPException(401, "Invalid provisioning key.")
+    if query_one("SELECT 1 FROM users WHERE id = ?", (body.user_id,)):
+        raise HTTPException(409, "User already exists.")
+    with cursor() as cur:
+        cur.execute(
+            """INSERT INTO users (id, password_hash, display_name, role, jurisdiction, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (body.user_id, generate_password_hash(body.password), body.display_name,
+             body.role.value, body.jurisdiction, _now().isoformat()),
+        )
+    user = query_one("SELECT * FROM users WHERE id = ?", (body.user_id,))
+    _event(request, "provision_user", "success", detail=f"created account: {body.user_id}")
     return {"user": _user_view(user)}
 
 
