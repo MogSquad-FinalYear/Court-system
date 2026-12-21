@@ -57,6 +57,23 @@ CREATE TABLE IF NOT EXISTS document_versions (
 CREATE INDEX IF NOT EXISTS idx_versions_doc ON document_versions(document_id);
 CREATE INDEX IF NOT EXISTS idx_versions_hash ON document_versions(content_hash);
 
+-- Videos are stored by the video service under the case-number folder.
+-- This table keeps their document metadata without copying their bytes into
+-- the content-addressed document blob store.
+CREATE TABLE IF NOT EXISTS video_documents (
+    id              TEXT PRIMARY KEY,
+    case_number     TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    filename        TEXT NOT NULL,
+    doc_type        TEXT NOT NULL,
+    media_type      TEXT NOT NULL,
+    jurisdiction    TEXT NOT NULL,
+    classification  TEXT NOT NULL DEFAULT 'restricted',
+    created_at      TEXT NOT NULL,
+    created_by      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_video_documents_case ON video_documents(case_number);
+
 -- Signatures and court seals, both bound to one exact version.
 CREATE TABLE IF NOT EXISTS attestations (
     id              TEXT PRIMARY KEY,

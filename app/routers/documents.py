@@ -8,6 +8,7 @@ services/extraction.py for why, and for how upload behaves when it is
 unavailable.
 """
 import json
+import mimetypes
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,13 +16,15 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
-from app.config import ALLOWED_SUFFIXES, MAX_UPLOAD_MB
+from app.config import ALLOWED_SUFFIXES, MAX_UPLOAD_MB, VIDEO_DIR, VIDEO_SUFFIXES
 from app.db import cursor, query_all, query_one
 from app.models import (
     AttestationOut,
     DocumentDetail,
     DocumentSummary,
     SearchHit,
+    VideoDocumentCreate,
+    VideoDocumentOut,
     VersionOut,
 )
 from app.security import Classification, Principal, current_principal
@@ -122,8 +125,13 @@ def _ingest(upload: UploadFile) -> tuple[str, int]:
 
 
 def _run_extraction(version_id: str, document_id: str, title: str,
-                    content_hash: str) -> extraction.ExtractionOutcome:
-    outcome = extraction.extract_document(storage.ensure_local(content_hash))
+                    content_hash: str, filename: str) -> extraction.ExtractionOutcome:
+    if Path(filename).suffix.lower() in VIDEO_SUFFIXES:
+        outcome = extraction.ExtractionOutcome(
+            status="skipped", error="Video files are stored without text extraction."
+        )
+    else:
+        outcome = extraction.extract_document(storage.ensure_local(content_hash))
     with cursor() as cur:
         cur.execute(
             """UPDATE document_versions
@@ -183,7 +191,7 @@ def create_document(
              content_hash, now, principal.user_id, note),
         )
 
-    _run_extraction(version_id, document_id, title, content_hash)
+    _run_extraction(version_id, document_id, title, content_hash, file.filename or "")
     _audit(principal, document_id, "create", True, f"v1 {content_hash[:12]}")
     return get_document(document_id, principal=principal)
 
@@ -222,7 +230,9 @@ def add_version(
             (version_id, document_id, next_no, file.filename, file.content_type,
              size, content_hash, _now(), principal.user_id, note),
         )
-    _run_extraction(version_id, document_id, doc["title"], content_hash)
+    _run_extraction(
+        version_id, document_id, doc["title"], content_hash, file.filename or ""
+    )
     _audit(principal, document_id, "add_version", True, f"v{next_no}")
     return get_document(document_id, principal=principal)
 
@@ -266,6 +276,89 @@ def list_documents(
             last_updated=r["last_updated"],
         )
         for r in visible
+    ]
+
+
+@router.post("/videos", response_model=VideoDocumentOut, status_code=201)
+def create_video_document(
+    body: VideoDocumentCreate,
+    principal: Principal = Depends(current_principal),
+) -> VideoDocumentOut:
+    """Record metadata for a video already stored under its case-number folder."""
+    if not principal.may_upload:
+        _audit(principal, None, "create_video", False, "role may not upload")
+        raise HTTPException(
+            403, f"Role '{principal.role.value}' may not upload documents."
+        )
+
+    filename = Path(body.filename)
+    suffix = filename.suffix.lower()
+    if filename.name != body.filename or suffix not in VIDEO_SUFFIXES:
+        raise HTTPException(400, "filename must be a supported video file name.")
+
+    root = VIDEO_DIR.resolve()
+    video_path = (root / body.case_number / body.filename).resolve()
+    if not video_path.is_relative_to(root):
+        raise HTTPException(400, "case_number and filename must identify a file under the video directory.")
+    if not video_path.is_file():
+        raise HTTPException(404, "Stored video file was not found.")
+
+    media_type = mimetypes.guess_type(body.filename)[0] or "application/octet-stream"
+    video_document_id = str(uuid.uuid4())
+    created_at = _now()
+    with cursor() as cur:
+        cur.execute(
+            """INSERT INTO video_documents
+               (id, case_number, title, filename, doc_type, media_type,
+                jurisdiction, classification, created_at, created_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (video_document_id, body.case_number, body.title, body.filename,
+             body.doc_type, media_type, principal.jurisdiction,
+             Classification.RESTRICTED.value, created_at, principal.user_id),
+        )
+    _audit(principal, video_document_id, "create_video", True, body.filename)
+    return VideoDocumentOut(
+        video_document_id=video_document_id,
+        case_number=body.case_number,
+        title=body.title,
+        filename=body.filename,
+        doc_type=body.doc_type,
+        media_type=media_type,
+        jurisdiction=principal.jurisdiction,
+        classification=Classification.RESTRICTED.value,
+        created_at=created_at,
+        created_by=principal.user_id,
+    )
+
+
+@router.get("/videos", response_model=list[VideoDocumentOut])
+def list_video_documents(
+    limit: int = Query(default=50, le=200),
+    principal: Principal = Depends(current_principal),
+) -> list[VideoDocumentOut]:
+    """List video metadata visible to the authenticated principal."""
+    rows = query_all(
+        "SELECT * FROM video_documents ORDER BY created_at DESC LIMIT ?",
+        (limit * 4,),
+    )
+    visible = [
+        row for row in rows
+        if principal.may_read(row["classification"], row["jurisdiction"])
+    ][:limit]
+    return [
+        VideoDocumentOut(
+            video_document_id=row["id"],
+            case_number=row["case_number"],
+            title=row["title"],
+            filename=row["filename"],
+            doc_type=row["doc_type"],
+            media_type=row["media_type"],
+            jurisdiction=row["jurisdiction"],
+            classification=row["classification"],
+            created_at=row["created_at"],
+            created_by=row["created_by"],
+        )
+        for row in visible
     ]
 
 
@@ -381,10 +474,14 @@ def reextract(
     )
     if not row:
         raise HTTPException(404, "Unknown version.")
+    if Path(row["filename"]).suffix.lower() in VIDEO_SUFFIXES:
+        raise HTTPException(400, "Video files do not support text extraction.")
     if not extraction.is_configured():
         raise HTTPException(503, "VISION_AGENT_API_KEY is not configured on this server.")
 
-    _run_extraction(row["id"], document_id, doc["title"], row["content_hash"])
+    _run_extraction(
+        row["id"], document_id, doc["title"], row["content_hash"], row["filename"]
+    )
     refreshed = query_one("SELECT * FROM document_versions WHERE id = ?", (row["id"],))
     return _version_out(refreshed)
 

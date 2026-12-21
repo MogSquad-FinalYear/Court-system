@@ -1,7 +1,7 @@
 """API response models."""
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AttestationOut(BaseModel):
@@ -66,6 +66,26 @@ class DocumentDetail(BaseModel):
     created_at: str
     created_by: str
     versions: list[VersionOut] = []
+
+
+class VideoDocumentCreate(BaseModel):
+    case_number: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
+    doc_type: str = Field(min_length=1)
+
+
+class VideoDocumentOut(BaseModel):
+    video_document_id: str
+    case_number: str
+    title: str
+    filename: str
+    doc_type: str
+    media_type: str
+    jurisdiction: str
+    classification: str
+    created_at: str
+    created_by: str
 
 
 class SearchHit(BaseModel):

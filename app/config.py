@@ -78,8 +78,14 @@ LANDING_AI_ENVIRONMENT = os.environ.get("LANDING_AI_ENVIRONMENT", "production")
 LANDING_AI_TIMEOUT_S = float(os.environ.get("LANDING_AI_TIMEOUT_S", "180"))
 
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "50"))
+VIDEO_DIR = Path(os.environ.get("VIDEO_DIR", DATA_DIR / "videos"))
+VIDEO_SUFFIXES = {
+    ".3gp", ".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg",
+    ".webm", ".wmv",
+}
 ALLOWED_SUFFIXES = {
-    ".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".docx"
+    ".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".docx",
+    *VIDEO_SUFFIXES,
 }
 
 # Signing key for document signatures and court seals. A real deployment

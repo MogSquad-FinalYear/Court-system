@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import CORS_ORIGINS, HOST, PORT
 from app.db import init_db
-from app.routers import auth, documents, filing, integrations, scheduling
+from app.routers import auth, documents, filing, integrations, scheduling, users
 from app.services import extraction
 
 app = FastAPI(
@@ -31,6 +31,7 @@ app.include_router(filing.router)
 app.include_router(scheduling.router)
 app.include_router(integrations.router)
 app.include_router(auth.router)
+app.include_router(users.router)
 
 
 @app.middleware("http")

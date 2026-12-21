@@ -147,6 +147,11 @@ ID and the ID for each advocate recorded for a party. Each named advocate must
 have a Bar Council ID; scheduling uses IDs to distinguish advocates who share
 a name. Do not put the key in the URL or commit it to source control.
 
+Registrars can list users with `GET /api/users`; filter by role with, for
+example, `GET /api/users?role=advocate`. Send the access token as a Bearer token
+in the `Authorization` header. The response includes user identity, role,
+jurisdiction, Bar Council ID, and status, but never password hashes.
+
 ### Access control
 
 Documents carry a `classification` (`public` / `restricted` / `sealed`) and
@@ -190,6 +195,16 @@ upload still stores and versions the file — the version row records
 `POST /api/documents/{id}/versions/{n}/reextract` retries later against the
 stored bytes. Losing a filing because a third-party API was down is not an
 acceptable failure mode.
+
+Video files are accepted by the document upload type filter, but are not
+sent to Landing AI for text extraction. Videos stored by the separate video
+storage route can be registered with `POST /api/documents/videos` using
+`case_number`, `title`, `filename`, and `doc_type`; `GET /api/documents/videos`
+returns the video records visible to the authenticated caller. The registration
+route expects the file to already exist at
+`VIDEO_DIR/<case_number>/<filename>`. `VIDEO_DIR` defaults to `data/videos`
+under the application data directory and can be overridden with an environment
+variable.
 
 ### Versioning and integrity
 
@@ -324,6 +339,8 @@ mistaken for an upstream answer. What is real is the framework in
 Document Management
 POST   /api/documents                                 upload + extract (v1)
 GET    /api/documents                                 list (access-filtered)
+POST   /api/documents/videos                          register stored video metadata
+GET    /api/documents/videos                          list video records (access-filtered)
 GET    /api/documents/search?q=                       full-text over extracted text
 GET    /api/documents/{id}                            detail + all versions + attestations
 POST   /api/documents/{id}/versions                   supersede with a new version

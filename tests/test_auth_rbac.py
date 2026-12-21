@@ -40,6 +40,7 @@ def client(tmp_path, monkeypatch):
     with db.cursor() as cur:
         for user_id, role, jurisdiction, bar_council_id in (
             ("judge-1", "judge", "KA-BLR", None),
+            ("registrar-1", "registrar", "KA-BLR", None),
             ("public-1", "public", "KA-BLR", None),
             ("advocate-1", "advocate", "KA-BLR", "KA/2001/2010"),
             ("litigant-1", "litigant", "KA-BLR", None),
@@ -88,6 +89,28 @@ def test_login_is_generic_and_me_comes_from_verified_claims(client):
     assert me.json()["user"]["id"] == "judge-1"
     assert "documents:sign" in me.json()["user"]["permissions"]
     assert me.json()["user"]["status"] == "active"
+
+
+def test_list_users_filters_by_role_and_requires_registrar(client):
+    assert client.get("/api/users?role=advocate").status_code == 401
+
+    judge_token = login(client, "judge-1")
+    assert client.get(
+        "/api/users?role=advocate",
+        headers={"Authorization": f"Bearer {judge_token}"},
+    ).status_code == 403
+
+    registrar_token = login(client, "registrar-1")
+    headers = {"Authorization": f"Bearer {registrar_token}"}
+    response = client.get("/api/users?role=advocate", headers=headers)
+    assert response.status_code == 200
+    users = response.json()["users"]
+    assert [user["id"] for user in users] == ["advocate-1"]
+    assert users[0]["role"] == "advocate"
+    assert users[0]["bar_council_id"] == "KA/2001/2010"
+    assert "password_hash" not in users[0]
+
+    assert client.get("/api/users?role=not-a-role", headers=headers).status_code == 422
 
 
 def test_provision_user_requires_configured_key_and_creates_requested_role(client):
@@ -346,6 +369,91 @@ def test_mutation_scope_comes_from_principal_not_request_fields(client):
     )
     assert response.status_code == 201
     assert response.json()["jurisdiction"] == "KA-BLR"
+
+
+def test_video_document_records_are_created_and_access_filtered(
+    client, tmp_path, monkeypatch
+):
+    import app.routers.documents as documents
+
+    video_dir = tmp_path / "videos"
+    video_path = video_dir / "CASE-123" / "hearing.mp4"
+    video_path.parent.mkdir(parents=True)
+    video_path.write_bytes(b"video")
+    monkeypatch.setattr(documents, "VIDEO_DIR", video_dir)
+
+    headers = {"Authorization": f"Bearer {login(client)}"}
+    response = client.post(
+        "/api/documents/videos",
+        headers=headers,
+        json={
+            "case_number": "CASE-123",
+            "title": "Hearing recording",
+            "filename": "hearing.mp4",
+            "doc_type": "hearing_recording",
+        },
+    )
+    assert response.status_code == 201
+    assert response.json()["media_type"] == "video/mp4"
+    assert response.json()["jurisdiction"] == "KA-BLR"
+
+    listed = client.get("/api/documents/videos", headers=headers)
+    assert listed.status_code == 200
+    assert [item["video_document_id"] for item in listed.json()] == [
+        response.json()["video_document_id"]
+    ]
+
+    public_headers = {"Authorization": f"Bearer {login(client, 'public-1')}"}
+    assert client.get("/api/documents/videos", headers=public_headers).json() == []
+
+
+def test_video_document_registration_rejects_unsupported_and_escaped_paths(
+    client, tmp_path, monkeypatch
+):
+    import app.routers.documents as documents
+
+    video_dir = tmp_path / "videos"
+    video_dir.mkdir()
+    (tmp_path / "outside.mp4").write_bytes(b"video")
+    monkeypatch.setattr(documents, "VIDEO_DIR", video_dir)
+    headers = {"Authorization": f"Bearer {login(client)}"}
+    payload = {
+        "case_number": "CASE-123",
+        "title": "Hearing recording",
+        "filename": "outside.txt",
+        "doc_type": "hearing_recording",
+    }
+
+    assert client.post(
+        "/api/documents/videos", headers=headers, json=payload
+    ).status_code == 400
+    payload.update(case_number="..", filename="outside.mp4")
+    assert client.post(
+        "/api/documents/videos", headers=headers, json=payload
+    ).status_code == 400
+
+
+def test_document_upload_accepts_video_without_running_text_extraction(
+    client, tmp_path, monkeypatch
+):
+    import app.routers.documents as documents
+    import app.services.storage as storage
+
+    monkeypatch.setattr(storage, "BLOB_DIR", tmp_path / "blobs")
+
+    def fail_if_extracted(*args, **kwargs):
+        pytest.fail("video upload should not call text extraction")
+
+    monkeypatch.setattr(documents.extraction, "extract_document", fail_if_extracted)
+    response = client.post(
+        "/api/documents",
+        headers={"Authorization": f"Bearer {login(client)}"},
+        data={"title": "Hearing recording", "jurisdiction": "KA-BLR"},
+        files={"file": ("hearing.mp4", b"video", "video/mp4")},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["versions"][0]["extraction_status"] == "skipped"
 
 
 def test_connector_idempotency_is_user_scoped(client):
