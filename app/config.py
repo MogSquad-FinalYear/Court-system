@@ -35,6 +35,15 @@ if CLOUDINARY_URL and not all(
 ):
     raise RuntimeError("CLOUDINARY_URL must contain a cloud name, API key, and API secret")
 
+# Legal RAG backend. Documents-page uploads in a format it reads (PDF and
+# scanned images) are stored on its machine instead of Cloudinary, and those
+# with a case number are indexed there. Empty = nothing goes there.
+RAG_BACKEND_URL = os.environ.get("RAG_BACKEND_URL", "").strip().rstrip("/")
+RAG_INTERNAL_KEY = os.environ.get("RAG_INTERNAL_KEY", "")
+RAG_TIMEOUT_S = float(os.environ.get("RAG_TIMEOUT_S", "120"))
+if RAG_BACKEND_URL and not RAG_INTERNAL_KEY:
+    raise RuntimeError("RAG_BACKEND_URL is set but RAG_INTERNAL_KEY is not")
+
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 BLOB_DIR.mkdir(parents=True, exist_ok=True)
 
