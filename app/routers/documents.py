@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.request import Request, urlopen
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import (
+    APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile,
+)
 from fastapi.responses import FileResponse
 
 import app.config as config
@@ -33,6 +37,11 @@ from app.models import (
 from app.services import extraction, search, seals, storage
 
 router = APIRouter(prefix="/api/documents", tags=["Document Management"])
+log = logging.getLogger(__name__)
+
+# What the Legal RAG pipeline can read (rag/pipeline/ocr_extractor.py):
+# PDFs and scanned images. Other uploads are stored but not indexed.
+RAG_FORMATS = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 
 # Module-level alias preserved so existing tests monkeypatching `documents.VIDEO_DIR` work.
 VIDEO_DIR = config.VIDEO_DIR
@@ -134,9 +143,13 @@ def _ingest(upload: UploadFile) -> tuple[str, int]:
             400, f"Unsupported file type '{suffix}'. Allowed: {sorted(config.ALLOWED_SUFFIXES)}"
         )
     try:
-        content_hash, size = storage.store_stream(upload.file)
+        # Formats the Legal RAG pipeline reads are kept on the RAG machine
+        # (and indexed if they carry a case number); the rest go to Cloudinary.
+        content_hash, size = storage.store_stream(upload.file, to_rag=suffix in RAG_FORMATS)
     except storage.FileTooLargeError as exc:
         raise HTTPException(413, str(exc))
+    except storage.StorageError as e:
+        raise HTTPException(503, f"The file could not be saved: {e}")
     if size == 0:
         raise HTTPException(400, "Uploaded file is empty.")
     return content_hash, size
@@ -176,6 +189,48 @@ def _run_extraction(
     return outcome
 
 
+def _request_rag_index(document_id: str, version_id: str) -> None:
+    """Ask the Legal RAG backend to index this version, straight from the copy
+    of the file stored on its machine (see services/storage.py). Runs after
+    the upload response is sent. Only for documents whose case number belongs
+    to an existing case and whose file the pipeline can read. Never raises:
+    the upload itself has already succeeded."""
+    if not config.RAG_BACKEND_URL:
+        return
+    try:
+        doc = query_one("SELECT * FROM documents WHERE id = ?", (document_id,))
+        ver = query_one("SELECT * FROM document_versions WHERE id = ?", (version_id,))
+        if not doc or not ver or not (doc["case_number"] or "").strip():
+            return
+        if Path(ver["filename"] or "").suffix.lower() not in RAG_FORMATS:
+            return
+        case = query_one("SELECT id, case_number, title FROM cases WHERE case_number = ?",
+                         (doc["case_number"],))
+        if not case:
+            return
+        body = json.dumps({
+            "document_id": document_id,
+            "version_no": ver["version_no"],
+            "content_hash": ver["content_hash"],
+            "filename": ver["filename"],
+            "title": doc["title"],
+            "doc_type": doc["doc_type"],
+            "classification": doc["classification"],
+            "jurisdiction": doc["jurisdiction"],
+            "case_id": case["id"],
+            "case_number": case["case_number"],
+            "case_title": case["title"],
+        }).encode()
+        request = Request(
+            f"{config.RAG_BACKEND_URL}/api/internal/index", data=body, method="POST",
+            headers={"X-Internal-Key": config.RAG_INTERNAL_KEY, "Content-Type": "application/json"},
+        )
+        with urlopen(request, timeout=30) as response:
+            response.read()
+    except Exception:
+        log.exception("Could not request Legal RAG indexing for document %s", document_id)
+
+
 @router.post("", response_model=DocumentDetail, status_code=201)
 def create_document(
     file: UploadFile = File(...),
@@ -187,6 +242,7 @@ def create_document(
     is_child_sensitive: bool = Form(default=False),
     note: str | None = Form(default=None),
     principal: Principal = Depends(current_principal),
+    background_tasks: BackgroundTasks = None,
 ) -> DocumentDetail:
     """Upload a new document (version 1) and extract its text."""
     if not has_permission(principal, "documents:upload"):
@@ -258,6 +314,7 @@ def create_document(
 
     _run_extraction(version_id, document_id, title, content_hash, file.filename or "")
     _audit(principal, document_id, "create", True, f"v1 {content_hash[:12]}")
+    background_tasks.add_task(_request_rag_index, document_id, version_id)
     return get_document(document_id, principal=principal)
 
 
@@ -267,6 +324,7 @@ def add_version(
     file: UploadFile = File(...),
     note: str | None = Form(default=None),
     principal: Principal = Depends(current_principal),
+    background_tasks: BackgroundTasks = None,
 ) -> DocumentDetail:
     """Supersede a document with a new immutable version."""
     doc = _load_document(document_id)
@@ -305,6 +363,7 @@ def add_version(
         )
     _run_extraction(version_id, document_id, doc["title"], content_hash, file.filename or "")
     _audit(principal, document_id, "add_version", True, f"v{next_no}")
+    background_tasks.add_task(_request_rag_index, document_id, version_id)
     return get_document(document_id, principal=principal)
 
 
